@@ -162,9 +162,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     static let zoomCap: Double = 43
     @Published var zoomRange: ClosedRange<Double> = 0...zoomCap
     // ponytail: the camera reports exposure 1-2500 (0.1 ms units), but past ~30 the image is
-    // fully washed out in normal room light. Cap the slider at 50 (headroom for dim rooms) so
+    // fully washed out in normal room light. Cap the slider at 75 (raised from 50 on 2026-11-30: too dark at 50) so
     // the useful range fills the track. GUI only; the CLI keeps the camera's range.
-    static let exposureCap: Double = 50
+    static let exposureCap: Double = 75
     @Published var exposureRange: ClosedRange<Double> = 1...exposureCap
     @Published var whiteBalanceRange: ClosedRange<Double> = 2000...10000
     @Published var brightnessRange: ClosedRange<Double> = 0...100
