@@ -139,6 +139,12 @@ func audioSetMute(_ objID: AudioObjectID, _ mute: Bool) {
 
 // MARK: - Model
 
+// Holds only the meter level, so the 20 Hz updates re-evaluate MicLevelMeter alone and not the
+// whole PanelView (which observes CameraModel).
+final class MicLevelState: ObservableObject {
+    @Published var level: Double = 0 // 0...1, smoothed (fast attack / slow release)
+}
+
 enum PreviewState {
     case idle          // panel closed, session stopped
     case starting      // session configured, waiting for first frame
@@ -181,7 +187,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // ponytail: AVCaptureAudioChannel.averagePowerLevel is peak-ish dBFS already smoothed by
     // AVFoundation internally; polling it on a timer is far simpler than writing our own
     // RMS/peak accumulator over raw CMSampleBuffers, and it's plenty accurate for a UI meter.
-    @Published var micLevel: Double = 0 // 0...1, smoothed (fast attack / slow release)
+    let micMeter = MicLevelState()
     private let audioSession = AVCaptureSession()
     private var audioSessionConfigured = false
     private var audioChannel: AVCaptureAudioChannel?
@@ -573,7 +579,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if audioSessionConfigured {
             sessionQueue.async { self.audioSession.stopRunning() }
         }
-        micLevel = 0
+        micMeter.level = 0
     }
 
     private func pollMicLevel() {
@@ -583,10 +589,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let normalized = Double(max(0, min(1, (db + 60) / 60))) // -60dB..0dB -> 0..1, clamps quiet noise floor to 0
         // Smooth: fast attack (jump up quickly) so transients read immediately, slow release
         // (decay gradually) so the meter doesn't flicker between polls.
-        if normalized > micLevel {
-            micLevel = normalized
+        if normalized > micMeter.level {
+            micMeter.level = normalized
         } else {
-            micLevel = micLevel * 0.85 + normalized * 0.15
+            micMeter.level = micMeter.level * 0.85 + normalized * 0.15
         }
     }
 
@@ -1199,8 +1205,10 @@ struct ApertureSlider: View {
 // MARK: - Mic level meter (thin horizontal bar; amber fill, hotter tone near clipping)
 
 struct MicLevelMeter: View {
-    let level: Double // 0...1
+    // Observed here (not on CameraModel) so only the meter redraws at 20 Hz.
+    @ObservedObject var meter: MicLevelState
     let dimmed: Bool
+    private var level: Double { meter.level }
 
     private let height: CGFloat = 5
     private let hotThreshold: Double = 0.85
@@ -1423,7 +1431,7 @@ struct PanelView: View {
                     // to other apps, not our own monitoring tap, so the meter keeps reading input
                     // level while muted (dimmed) rather than forcing it to 0 — that's more useful for
                     // confirming the mic still hears you before you unmute.
-                    MicLevelMeter(level: model.micLevel, dimmed: model.micMuted)
+                    MicLevelMeter(meter: model.micMeter, dimmed: model.micMuted)
 
                     Rectangle().fill(Aperture.hairline).frame(height: 1)
                         .padding(.top, 2)
