@@ -984,34 +984,34 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     // Called by refresh() only when it just opened a new controller (its init read the real zoom
-    // from the camera). Skips the write when the camera is already at the default.
+    // from the camera). Writes the default unless the camera is already there.
     // VVUVCController.zoom() only returns a cached value that setZoom() updates BEFORE it talks to
     // the camera, so reading it back proves nothing. A camera that just woke can ignore or undo
-    // the first write, so ~1 s later a freshly opened controller (its init does read the camera)
-    // checks, and one retry follows if the zoom is not there. Skipped when the user moved the zoom
-    // in between (the cache then differs from our write) or the connection changed.
+    // the first write, so ~1 s later _populateAllParams() re-reads every control from the camera
+    // into the cache (it does the GET_CUR requests the init does), and one retry follows if the
+    // zoom is not there. The check runs on every new connection, also when no write was needed.
+    // It is skipped when the user moved the zoom in between (the cache then differs from `want`)
+    // or the connection changed. The retry needs the saved default to still be what we verify.
     private func applyDefaultZoom(_ c: VVUVCController) {
         guard let target = clampedDefaultZoom else { return }
         let want = Int(target)
-        guard c.zoom() != want else { return }
-        c.setZoom(want)
-        zoom = target
-        logLine("zoom: applied default \(want)")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, self.controller === c, c.zoom() == want else { return }
-            self.controller = nil // release the old interface before opening a new controller
-            guard let fresh = VVUVCController(locationID: self.controllerLocationID) else {
-                self.connected = false
-                return
-            }
-            self.controller = fresh
-            let actual = fresh.zoom()
+        if c.zoom() != want {
+            c.setZoom(want)
+            zoom = target
+            logLine("zoom: applied default \(want)")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak c] in
+            guard let self, let c, self.controller === c, c.zoom() == want else { return }
+            c._populateAllParams()
+            let actual = c.zoom()
             logLine("zoom: default check, camera reads \(actual)")
-            if actual != want {
-                fresh.setZoom(want) // the single retry; not re-verified
+            if actual != want, self.clampedDefaultZoom == target {
+                c.setZoom(want) // the single retry; not re-verified
                 logLine("zoom: default retry written")
+                self.zoom = target
+            } else {
+                self.zoom = Double(actual)
             }
-            self.zoom = target
         }
     }
 
