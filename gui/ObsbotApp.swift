@@ -249,6 +249,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // videoQueue.async), so steady-state frames never hop to main: only the first frame after each
     // start does.
     private var previewFrameReported = false
+    // Created once (startPreviewAuthorized, on sessionQueue) and never replaced; assigned before
+    // the output joins the session, so no frame can reach videoQueue before it is set. The frame
+    // delegate matches on it, so a queued frame from any other output cannot claim preview state.
+    private var previewOutput: AVCaptureVideoDataOutput?
     private var keepAliveFrameReported = false
     var previewMirrorApplied = false // set once mirror is confirmed; reset in stopPreview so a fresh session re-applies
     private var frameTimeoutWork: DispatchWorkItem?
@@ -434,7 +438,6 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func startPreviewAuthorized() {
         guard visiblePanels > 0 else { return } // panel may have closed while permission prompt was up
         previewState = .starting
-        resetPreviewFrameFlag()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.sessionConfigured {
@@ -455,10 +458,12 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 }
                 let output = AVCaptureVideoDataOutput()
                 output.setSampleBufferDelegate(self, queue: self.videoQueue)
+                self.previewOutput = output
                 if self.session.canAddOutput(output) { self.session.addOutput(output) }
                 self.session.commitConfiguration()
                 self.sessionConfigured = true
             }
+            self.resetPreviewFrameFlag() // in order with the start: the next frame is a first frame
             self.session.startRunning()
         }
 
@@ -478,9 +483,13 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func stopPreview() {
         frameTimeoutWork?.cancel()
-        sessionQueue.async { self.session.stopRunning() }
+        // The reset is queued on videoQueue only after stopRunning returns, behind any frames of
+        // the closing session still waiting there; those see the flag set and do nothing.
+        sessionQueue.async {
+            self.session.stopRunning()
+            self.resetPreviewFrameFlag()
+        }
         previewState = .idle
-        resetPreviewFrameFlag()
         previewMirrorApplied = false // reset so the next preview session re-applies mirroring
     }
 
@@ -532,11 +541,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     @objc private func sessionRuntimeError(_ note: Notification) {
-        DispatchQueue.main.async {
-            self.previewState = .inUse
-            // Re-arm so the next frame (if the session recovers) flips the state back to .running.
-            self.resetPreviewFrameFlag()
-        }
+        DispatchQueue.main.async { self.previewState = .inUse }
+        // Re-arm so the next frame (if the session recovers) flips the state back to .running.
+        sessionQueue.async { self.resetPreviewFrameFlag() }
     }
 
     private func resetPreviewFrameFlag() {
@@ -621,16 +628,17 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // start (flags above); everything after that returns here without touching main.
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
-        // Only preview-output frames drive state recovery; keep-alive frames must not claim
-        // the preview is live (the keep-alive session delivers frames independently of the
-        // preview session).
+        // Only preview-output frames drive state recovery, matched positively on previewOutput;
+        // keep-alive frames must not claim the preview is live (the keep-alive session delivers
+        // frames independently of the preview session), and a frame from any other output (for
+        // example a replaced keep-alive output) is ignored.
         if output === keepAliveOutput {
             guard !keepAliveFrameReported else { return }
             keepAliveFrameReported = true
             logLine("keepalive: session running / frame received")
             return
         }
-        guard !previewFrameReported else { return }
+        guard output === previewOutput, !previewFrameReported else { return }
         previewFrameReported = true
         logLine("preview: first frame received")
         DispatchQueue.main.async {
