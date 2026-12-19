@@ -316,22 +316,18 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     // handleDeviceListChanged only reacts when the OBSBOT audio ID changes, which a wake does not
     // always do. The camera can reset its zoom on wake and leave the controller bound to a dead
-    // interface, so drop it at once. The USB device may not be back yet, so reconnect after 2 s,
-    // and once more 3 s later if that failed; then stop (the next panel open recovers). A second
-    // wake cancels the pending attempts. refresh() applies the default zoom.
-    private var wakeWork: [DispatchWorkItem] = []
+    // interface, so drop it at once. The USB device may not be back yet, so reconnect once after
+    // 3 s; the next panel open recovers anything later. A second wake cancels the pending
+    // reconnect. refresh() applies the default zoom.
+    private var wakeWork: DispatchWorkItem?
     @objc private func systemDidWake(_ note: Notification) {
-        logLine("wake: dropped controller, reconnecting in 2 s")
+        logLine("wake: dropped controller, reconnecting in 3 s")
         controller = nil
-        wakeWork.forEach { $0.cancel() }
-        wakeWork = [2.0, 5.0].map { delay in
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, delay == 2.0 || !self.connected else { return }
-                self.refresh()
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
-            return work
-        }
+        connected = false
+        wakeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        wakeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
 
     // CoreAudio device IDs (and the AVCaptureDevice behind the keep-alive input) die on every
@@ -1007,43 +1003,16 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     // Called by refresh() only when it just opened a new controller (its init read the real zoom
-    // from the camera). Writes the default unless the camera is already there.
-    // VVUVCController.zoom() only returns a cached value that setZoom() updates BEFORE it talks to
-    // the camera, so reading it back proves nothing. A camera that just woke can ignore or undo
-    // the first write, so ~1 s later _populateAllParams() re-reads every control from the camera
-    // into the cache (it does the GET_CUR requests the init does), and one retry follows if the
-    // zoom is not there. The check runs on every new connection, also when no write was needed.
-    // It is skipped when the user moved the zoom in between (the cache then differs from `want`)
-    // or the connection changed. The retry needs the saved default to still be what we verify.
+    // from the camera). Writes the default once, unless the camera is already there. There is no
+    // read-back: VVUVCController.zoom() returns a cache that setZoom() updates BEFORE the camera
+    // write, so it cannot show a write that failed.
     private func applyDefaultZoom(_ c: VVUVCController) {
         guard let target = clampedDefaultZoom else { return }
         let want = Int(target)
-        if c.zoom() != want {
-            c.setZoom(want)
-            zoom = Double(want)
-            logLine("zoom: applied default \(want)")
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak c] in
-            guard let self, let c, self.controller === c, c.zoom() == want else { return }
-            c._populateAllParams()
-            // A failed USB request during the re-read marks params unsupported (zoom() then reads
-            // 0 and setZoom no-ops), so drop the controller; the next panel open reconnects.
-            guard c.zoomSupported() else {
-                self.controller = nil
-                self.connected = false
-                logLine("zoom: default check failed, dropping controller")
-                return
-            }
-            let actual = c.zoom()
-            logLine("zoom: default check, camera reads \(actual)")
-            if actual != want, self.clampedDefaultZoom.map({ Int($0) }) == want {
-                c.setZoom(want) // the single retry; not re-verified
-                logLine("zoom: default retry written")
-                self.zoom = Double(want)
-            } else {
-                self.zoom = Double(actual)
-            }
-        }
+        guard c.zoom() != want else { return }
+        c.setZoom(want)
+        zoom = Double(want)
+        logLine("zoom: applied default \(want)")
     }
 
     // Whole numbers only, truncated like setZoom and the slider label, so the label, the stepper
