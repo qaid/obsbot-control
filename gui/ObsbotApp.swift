@@ -802,9 +802,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         // the camera's video pipeline open so the mic carries real audio.
         let output = AVCaptureVideoDataOutput()
         output.setSampleBufferDelegate(self, queue: videoQueue)
+        videoQueue.sync { keepAliveOutput = output } // visible to the frame delegate before any frame, like previewOutput
         if keepAliveSession.canAddOutput(output) { keepAliveSession.addOutput(output) }
         keepAliveSession.commitConfiguration()
-        keepAliveOutput = output
         keepAliveConfigured = true
         return true
     }
