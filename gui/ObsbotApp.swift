@@ -234,7 +234,11 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     @Published var previewState: PreviewState = .idle
     let session = AVCaptureSession()
     private var sessionConfigured = false
-    private var loggedFirstFrame = false
+    // Frame-delegate flags. Read and written ONLY on videoQueue (reset via resetPreviewFrameFlag /
+    // videoQueue.async), so steady-state frames never hop to main: only the first frame after each
+    // start does.
+    private var previewFrameReported = false
+    private var keepAliveFrameReported = false
     var previewMirrorApplied = false // set once mirror is confirmed; reset in stopPreview so a fresh session re-applies
     private var frameTimeoutWork: DispatchWorkItem?
     private let videoQueue = DispatchQueue(label: "obsbot.preview") // sample-buffer delegate callbacks ONLY
@@ -414,7 +418,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func startPreviewAuthorized() {
         guard visiblePanels > 0 else { return } // panel may have closed while permission prompt was up
         previewState = .starting
-        loggedFirstFrame = false
+        resetPreviewFrameFlag()
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.sessionConfigured {
@@ -460,6 +464,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         frameTimeoutWork?.cancel()
         sessionQueue.async { self.session.stopRunning() }
         previewState = .idle
+        resetPreviewFrameFlag()
         previewMirrorApplied = false // reset so the next preview session re-applies mirroring
     }
 
@@ -511,7 +516,15 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     @objc private func sessionRuntimeError(_ note: Notification) {
-        DispatchQueue.main.async { self.previewState = .inUse }
+        DispatchQueue.main.async {
+            self.previewState = .inUse
+            // Re-arm so the next frame (if the session recovers) flips the state back to .running.
+            self.resetPreviewFrameFlag()
+        }
+    }
+
+    private func resetPreviewFrameFlag() {
+        videoQueue.async { self.previewFrameReported = false }
     }
 
     // MARK: Mic level meter
@@ -596,27 +609,29 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    // Runs on videoQueue for EVERY frame, preview and keep-alive. Each output reports once per
+    // start (flags above); everything after that returns here without touching main.
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        // Only preview-output frames drive state recovery; keep-alive frames must not claim
+        // the preview is live (the keep-alive session delivers frames independently of the
+        // preview session).
+        if output === keepAliveOutput {
+            guard !keepAliveFrameReported else { return }
+            keepAliveFrameReported = true
+            FileHandle.standardError.write("keepalive: session running / frame received\n".data(using: .utf8)!)
+            return
+        }
+        guard !previewFrameReported else { return }
+        previewFrameReported = true
+        FileHandle.standardError.write("preview: first frame received\n".data(using: .utf8)!)
         DispatchQueue.main.async {
-            // Only preview-output frames drive state recovery; keep-alive frames must not claim
-            // the preview is live (the keep-alive session delivers frames independently of the
-            // preview session). A preview frame is ground truth: the camera is ours and working,
-            // so recover even if the 5s timeout already flipped us to .inUse (a late first frame
-            // on the OBSBOT's cold start). Guard against .idle/.denied so a stray frame arriving
-            // after stopPreview can't resurrect a torn-down preview.
-            if output !== self.keepAliveOutput {
-                if self.previewState == .starting || self.previewState == .inUse {
-                    self.previewState = .running
-                }
-                if !self.loggedFirstFrame {
-                    self.loggedFirstFrame = true
-                    FileHandle.standardError.write("preview: first frame received\n".data(using: .utf8)!)
-                }
-            }
-            if output === self.keepAliveOutput, !self.loggedKeepAliveFrame {
-                self.loggedKeepAliveFrame = true
-                FileHandle.standardError.write("keepalive: session running / frame received\n".data(using: .utf8)!)
+            // A preview frame is ground truth: the camera is ours and working, so recover even if
+            // the 5s timeout already flipped us to .inUse (a late first frame on the OBSBOT's cold
+            // start). Guard against .idle/.denied so a stray frame arriving after stopPreview can't
+            // resurrect a torn-down preview.
+            if self.previewState == .starting || self.previewState == .inUse {
+                self.previewState = .running
             }
         }
     }
@@ -734,7 +749,6 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     private var keepAliveOutput: AVCaptureVideoDataOutput?
-    private var loggedKeepAliveFrame = false
 
     private func startKeepAliveSession() {
         guard keepMicLiveDuringCalls, !keepAliveRunning else { return }
@@ -797,7 +811,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func startKeepAliveSessionAuthorized() {
         guard keepMicLiveDuringCalls, !keepAliveRunning else { return }
-        loggedKeepAliveFrame = false
+        videoQueue.async { self.keepAliveFrameReported = false }
         keepAliveRunning = true
         FileHandle.standardError.write("keepalive: session starting\n".data(using: .utf8)!)
         sessionQueue.async { [weak self] in
