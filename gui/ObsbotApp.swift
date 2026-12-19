@@ -325,7 +325,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         controller = nil
         connected = false
         wakeWork?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.refresh() }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.connected else { return } // a panel open may have reconnected already
+            self.refresh()
+        }
         wakeWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: work)
     }
@@ -1017,7 +1020,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     // Whole numbers only, truncated like setZoom and the slider label, so the label, the stepper
     // and the camera agree.
-    func setDefaultZoom() { defaultZoom = Double(Int(zoom)) }
+    func setDefaultZoom() {
+        defaultZoom = Double(Int(min(max(zoom, zoomRange.lowerBound), zoomRange.upperBound))) // clamp first: a CLI zoom above the cap must not be saved
+    }
     func clearDefaultZoom() { defaultZoom = nil }
 
     func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
