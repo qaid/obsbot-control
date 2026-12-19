@@ -305,6 +305,18 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         NotificationCenter.default.addObserver(self, selector: #selector(sessionRuntimeError(_:)),
                                                name: .AVCaptureSessionRuntimeError, object: session)
         installDeviceListListener()
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(systemDidWake(_:)),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    // handleDeviceListChanged only reacts when the OBSBOT audio ID changes, which a wake does not
+    // always do. The camera can reset its zoom on wake and leave the controller bound to a dead
+    // interface, so drop it and reconnect here too. refresh() applies the default zoom; it skips
+    // the write when the camera is already there.
+    @objc private func systemDidWake(_ note: Notification) {
+        logLine("wake: reconnecting camera")
+        controller = nil
+        refresh()
     }
 
     // CoreAudio device IDs (and the AVCaptureDevice behind the keep-alive input) die on every
