@@ -920,7 +920,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let loc = findOBSBOTLocationID()
         if loc == 0 || loc != controllerLocationID { controller = nil }
         var newConnection = false
-        if controller == nil, loc != 0, let c = VVUVCController(locationID: loc) {
+        // A controller whose setup failed (zoom unsupported) is dropped and counts as not connected.
+        if controller == nil, loc != 0, let c = VVUVCController(locationID: loc), c.zoomSupported() {
             controller = c
             controllerLocationID = loc
             deviceName = findOBSBOTProductName()
