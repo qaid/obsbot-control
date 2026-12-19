@@ -1014,6 +1014,14 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak c] in
             guard let self, let c, self.controller === c, c.zoom() == want else { return }
             c._populateAllParams()
+            // A failed USB request during the re-read marks params unsupported (zoom() then reads
+            // 0 and setZoom no-ops), so drop the controller; the next panel open reconnects.
+            guard c.zoomSupported() else {
+                self.controller = nil
+                self.connected = false
+                logLine("zoom: default check failed, dropping controller")
+                return
+            }
             let actual = c.zoom()
             logLine("zoom: default check, camera reads \(actual)")
             if actual != want, self.clampedDefaultZoom == target {
