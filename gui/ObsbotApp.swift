@@ -899,7 +899,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // just floats until dismissed instead of closing on click-away. If it's already pinned, bring
     // it forward rather than no-op (setPinned early-returns when the state is unchanged).
     func showPanel() {
-        refresh()
+        refreshOnOpen()
         if pinned {
             bringPinWindowForward()
         } else {
@@ -907,8 +907,18 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    // One launch or panel open reaches refresh() from several places (init, showPanel, then the
+    // new window's onAppear), each doing IOKit discovery and UVC reads. The open paths call this
+    // instead: it skips when a refresh just ran, so one open costs one refresh. A later open is
+    // well past the window and reads fresh values. Slider setters keep calling refresh() directly.
+    private var lastRefresh = Date.distantPast
+    func refreshOnOpen() {
+        if Date().timeIntervalSince(lastRefresh) > 1.0 { refresh() }
+    }
+
     // Connect (or reconnect) and pull live values from the camera.
     func refresh() {
+        lastRefresh = Date()
         if controller == nil {
             let loc = findOBSBOTLocationID()
             if loc != 0, let c = VVUVCController(locationID: loc) {
@@ -1320,7 +1330,7 @@ struct PanelView: View {
             LinearGradient(colors: [Aperture.bgTop, Aperture.bgBottom], startPoint: .top, endPoint: .bottom)
         )
         .onAppear {
-            model.refresh()
+            model.refreshOnOpen()
             model.refreshLaunchAtLogin()
             if countsAppearance { model.panelAppeared() }
         }
