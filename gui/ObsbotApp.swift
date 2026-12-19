@@ -1006,16 +1006,26 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     // Called by refresh() only when it just opened a new controller (its init read the real zoom
-    // from the camera). Writes the default once, unless the camera is already there. There is no
+    // from the camera). A write made right at connect does not reach the camera (seen on
+    // hardware), so the write is sent ~2 s later; until then the slider keeps the camera's value.
+    // The write is skipped when the controller changed, the default was cleared or changed, the
+    // camera already has it, or the user moved the zoom (setZoom cancels it). There is no
     // read-back: VVUVCController.zoom() returns a cache that setZoom() updates BEFORE the camera
     // write, so it cannot show a write that failed.
+    private var defaultZoomWork: DispatchWorkItem?
     private func applyDefaultZoom(_ c: VVUVCController) {
+        defaultZoomWork?.cancel()
         guard let target = clampedDefaultZoom else { return }
         let want = Int(target)
-        guard c.zoom() != want else { return }
-        c.setZoom(want)
-        zoom = Double(want)
-        logLine("zoom: applied default \(want)")
+        let work = DispatchWorkItem { [weak self, weak c] in
+            guard let self, let c, self.controller === c, c.zoom() != want,
+                  self.clampedDefaultZoom.map({ Int($0) }) == want else { return }
+            c.setZoom(want)
+            self.zoom = Double(want)
+            logLine("zoom: applied default \(want)")
+        }
+        defaultZoomWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
     }
 
     // Whole numbers only, truncated like setZoom and the slider label, so the label, the stepper
@@ -1025,7 +1035,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
     func clearDefaultZoom() { defaultZoom = nil }
 
-    func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
+    func setZoom(_ v: Double) {
+        defaultZoomWork?.cancel() // the user took over the zoom
+        controller?.setZoom(Int(v))
+    }
 
     // ponytail: dragging Exposure or White Balance drops only that control out of auto
     // (autoFocus stays on) but shows "Auto Off"; touching a slider means you're taking over.
