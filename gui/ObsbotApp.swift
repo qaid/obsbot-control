@@ -1370,7 +1370,7 @@ struct PanelView: View {
     private var defaultZoomRow: some View {
         HStack(spacing: 8) {
             Button(action: model.setDefaultZoom) {
-                Text(model.defaultZoom.map { "Default \(Int($0))" } ?? "Set as default")
+                Text(model.defaultZoom.map { "Set default (\(Int($0)))" } ?? "Set as default")
                     .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                     .foregroundColor(Aperture.accent)
                     .padding(.horizontal, 10)
