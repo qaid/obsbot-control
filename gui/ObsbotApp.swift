@@ -165,6 +165,18 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // slider there. GUI only; the CLI keeps the camera's range.
     static let zoomCap: Double = 43
     @Published var zoomRange: ClosedRange<Double> = 0...zoomCap
+    // Zoom applied once on each NEW camera connection (launch, replug, wake), never on a plain
+    // panel open. Read with `as? Double`: 0 is a valid zoom, so a missing key must stay nil.
+    @Published var defaultZoom: Double? = UserDefaults.standard.object(forKey: "defaultZoom") as? Double {
+        didSet {
+            if let defaultZoom { UserDefaults.standard.set(defaultZoom, forKey: "defaultZoom") }
+            else { UserDefaults.standard.removeObject(forKey: "defaultZoom") }
+        }
+    }
+    // The saved default, clamped to the camera's current zoom range (nil when none is set).
+    private var clampedDefaultZoom: Double? {
+        defaultZoom.map { min(max($0, zoomRange.lowerBound), zoomRange.upperBound) }
+    }
     // ponytail: the camera reports exposure 1-2500 (0.1 ms units), but past ~30 the image is
     // fully washed out in normal room light. Cap the slider at 333 (one 30 fps frame; raised from 50 on 2026-11-30, then 75 and 100 on 2026-12-03: too dark) so
     // the useful range fills the track. GUI only; the CLI keeps the camera's range.
@@ -227,6 +239,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private let micListenerQueue = DispatchQueue.global(qos: .utility)
 
     private var controller: VVUVCController?
+    private var controllerLocationID: UInt32 = 0 // the locationID `controller` was opened for
 
     // MARK: Preview (one AVCaptureSession owned by the model, shared by popover and pinned window)
     @Published var previewState: PreviewState = .idle
@@ -334,7 +347,13 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         // refreshMic() re-arms the IsRunningSomewhere listener only when it finds the device, so
         // drop the old (dead-ID) listener here first; this covers the unplug case too.
         removeMicRunningSomewhereListener()
-        refreshMic()
+        // A replug or wake leaves the UVC controller bound to a dead interface, even when the USB
+        // locationID comes back unchanged. Drop it so refresh() reconnects (and applies the
+        // default zoom) with the panel closed. refresh() also re-reads the mic once the camera is
+        // found; when the camera is gone, clear the mic state here.
+        controller = nil
+        refresh()
+        if !connected { refreshMic() }
     }
 
     // Reference-count panel appearances: the popover and the pinned window share the session.
@@ -873,20 +892,19 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // Connect (or reconnect) and pull live values from the camera.
     func refresh() {
         lastRefresh = Date()
-        if controller == nil {
-            let loc = findOBSBOTLocationID()
-            if loc != 0, let c = VVUVCController(locationID: loc) {
-                controller = c
-                deviceName = findOBSBOTProductName()
-            }
+        // One IOKit scan serves both checks. No OBSBOT: reads would return stale values, so drop
+        // the controller. A different locationID than the controller was opened for means the
+        // camera was replugged: the old controller is stale too, reconnect.
+        let loc = findOBSBOTLocationID()
+        if loc == 0 || loc != controllerLocationID { controller = nil }
+        var newConnection = false
+        if controller == nil, loc != 0, let c = VVUVCController(locationID: loc) {
+            controller = c
+            controllerLocationID = loc
+            deviceName = findOBSBOTProductName()
+            newConnection = true
         }
         guard let c = controller else {
-            connected = false
-            return
-        }
-        // If the camera was unplugged, reads return stale values; re-check IOKit presence.
-        if findOBSBOTLocationID() == 0 {
-            controller = nil
             connected = false
             return
         }
@@ -907,6 +925,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
         // Auto reflects the camera's actual state: all three auto-capable controls in auto.
         autoMode = c.autoFocus() && c.autoWhiteBalance() && c.autoExposureMode() != UVC_AEMode_Manual
+
+        if newConnection { applyDefaultZoom(c) }
 
         logLine("obsbot-gui: connected to \(deviceName), zoom=\(Int(zoom)) exposure=\(Int(exposure)) wb=\(Int(whiteBalance))K bright=\(Int(brightness))")
 
@@ -951,6 +971,41 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         audioSetMute(audioDeviceID, muted)
     }
 
+    // Called by refresh() only when it just opened a new controller (its init read the real zoom
+    // from the camera). Skips the write when the camera is already at the default.
+    // VVUVCController.zoom() only returns a cached value that setZoom() updates BEFORE it talks to
+    // the camera, so reading it back proves nothing. A camera that just woke can ignore or undo
+    // the first write, so ~1 s later a freshly opened controller (its init does read the camera)
+    // checks, and one retry follows if the zoom is not there. Skipped when the user moved the zoom
+    // in between (the cache then differs from our write) or the connection changed.
+    private func applyDefaultZoom(_ c: VVUVCController) {
+        guard let target = clampedDefaultZoom else { return }
+        let want = Int(target)
+        guard c.zoom() != want else { return }
+        c.setZoom(want)
+        zoom = target
+        logLine("zoom: applied default \(want)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            guard let self, self.controller === c, c.zoom() == want else { return }
+            self.controller = nil // release the old interface before opening a new controller
+            guard let fresh = VVUVCController(locationID: self.controllerLocationID) else {
+                self.connected = false
+                return
+            }
+            self.controller = fresh
+            let actual = fresh.zoom()
+            logLine("zoom: default check, camera reads \(actual)")
+            if actual != want {
+                fresh.setZoom(want) // the single retry; not re-verified
+                logLine("zoom: default retry written")
+            }
+            self.zoom = target
+        }
+    }
+
+    func setDefaultZoom() { defaultZoom = zoom }
+    func clearDefaultZoom() { defaultZoom = nil }
+
     func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
 
     // ponytail: dragging Exposure or White Balance drops only that control out of auto
@@ -982,6 +1037,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func reset() {
         controller?.resetParamsToDefaults()
+        // Zoom returns to the saved default when one is set; every other control uses the camera's defaults.
+        if let d = clampedDefaultZoom { controller?.setZoom(Int(d)) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refresh() }
     }
 }
@@ -1295,6 +1352,36 @@ struct PanelView: View {
         // forcing an exact 16px transparent-corner popover isn't worth the NSWindow surgery.
     }
 
+    // Under the zoom slider: saves the current zoom as the one applied when the camera connects.
+    private var defaultZoomRow: some View {
+        HStack(spacing: 8) {
+            Button(action: model.setDefaultZoom) {
+                Text(model.defaultZoom.map { "Default \(Int($0))" } ?? "Set as default")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(Aperture.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Aperture.accent.opacity(model.defaultZoom == nil ? 0.05 : 0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 6)
+                        .stroke(Aperture.accent.opacity(0.35), lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("Use the current zoom as the default when the camera connects")
+
+            if model.defaultZoom != nil {
+                Button(action: model.clearDefaultZoom) {
+                    Text("Clear")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(Aperture.label)
+                }
+                .buttonStyle(.plain)
+                .help("Stop applying a default zoom")
+            }
+            Spacer()
+        }
+    }
+
     private var hairline: some View { Rectangle().fill(Aperture.hairline).frame(height: 1) }
 
     // Preview area: 300x169 (16:9), warm placeholder states instead of a black slab.
@@ -1375,8 +1462,11 @@ struct PanelView: View {
             hairline
 
             VStack(spacing: 16) {
-                ApertureSlider(label: "ZOOM", value: $model.zoom, range: model.zoomRange,
-                               step: 1, format: { "\(Int($0))" }, onChange: model.setZoom)
+                VStack(alignment: .leading, spacing: 8) {
+                    ApertureSlider(label: "ZOOM", value: $model.zoom, range: model.zoomRange,
+                                   step: 1, format: { "\(Int($0))" }, onChange: model.setZoom)
+                    defaultZoomRow
+                }
                 ApertureSlider(label: "EXPOSURE", value: $model.exposure, range: model.exposureRange,
                                step: 1, format: { "\(Int($0))" }, onChange: model.setExposure)
                 ApertureSlider(label: "WHITE BALANCE", value: $model.whiteBalance, range: model.whiteBalanceRange,
