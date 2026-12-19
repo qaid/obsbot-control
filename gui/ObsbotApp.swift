@@ -903,15 +903,17 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // One launch or panel open reaches refresh() from several places (init, showPanel, then the
     // new window's onAppear), each doing IOKit discovery and UVC reads. The open paths call this
     // instead: it skips when a refresh just ran, so one open costs one refresh. A later open is
-    // well past the window and reads fresh values. Slider setters keep calling refresh() directly.
-    private var lastRefresh = Date.distantPast
+    // well past the window and runs refresh() again (which re-reads the controller's cache, not the
+    // camera). It never skips while disconnected, so a missing camera is retried on every open.
+    // init and the delayed refreshes after setAuto and reset call refresh() directly.
+    private var lastRefresh: TimeInterval = -.infinity // systemUptime: not affected by clock changes
     func refreshOnOpen() {
-        if Date().timeIntervalSince(lastRefresh) > 1.0 { refresh() }
+        if !connected || ProcessInfo.processInfo.systemUptime - lastRefresh > 1.0 { refresh() }
     }
 
     // Connect (or reconnect) and pull live values from the camera.
     func refresh() {
-        lastRefresh = Date()
+        lastRefresh = ProcessInfo.processInfo.systemUptime
         // One IOKit scan serves both checks. No OBSBOT: reads would return stale values, so drop
         // the controller. A different locationID than the controller was opened for means the
         // camera was replugged: the old controller is stale too, reconnect.
@@ -946,6 +948,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         // Auto reflects the camera's actual state: all three auto-capable controls in auto.
         autoMode = c.autoFocus() && c.autoWhiteBalance() && c.autoExposureMode() != UVC_AEMode_Manual
 
+        // The first connection the app sees, including recovery after a failed controller init.
         if newConnection { applyDefaultZoom(c) }
 
         logLine("obsbot-gui: connected to \(deviceName), zoom=\(Int(zoom)) exposure=\(Int(exposure)) wb=\(Int(whiteBalance))K bright=\(Int(brightness))")
