@@ -997,7 +997,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let want = Int(target)
         if c.zoom() != want {
             c.setZoom(want)
-            zoom = target
+            zoom = Double(want)
             logLine("zoom: applied default \(want)")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self, weak c] in
@@ -1008,14 +1008,15 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             if actual != want, self.clampedDefaultZoom == target {
                 c.setZoom(want) // the single retry; not re-verified
                 logLine("zoom: default retry written")
-                self.zoom = target
+                self.zoom = Double(want)
             } else {
                 self.zoom = Double(actual)
             }
         }
     }
 
-    func setDefaultZoom() { defaultZoom = zoom }
+    // Whole numbers only: the camera takes an Int, so the label, the stepper and the camera agree.
+    func setDefaultZoom() { defaultZoom = Double(Int(zoom.rounded())) }
     func clearDefaultZoom() { defaultZoom = nil }
 
     func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
