@@ -315,12 +315,22 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     // handleDeviceListChanged only reacts when the OBSBOT audio ID changes, which a wake does not
     // always do. The camera can reset its zoom on wake and leave the controller bound to a dead
-    // interface, so drop it and reconnect here too. refresh() applies the default zoom; it skips
-    // the write when the camera is already there.
+    // interface, so drop it at once. The USB device may not be back yet, so reconnect after 2 s,
+    // and once more 3 s later if that failed; then stop (the next panel open recovers). A second
+    // wake cancels the pending attempts. refresh() applies the default zoom.
+    private var wakeWork: [DispatchWorkItem] = []
     @objc private func systemDidWake(_ note: Notification) {
-        logLine("wake: reconnecting camera")
+        logLine("wake: dropped controller, reconnecting in 2 s")
         controller = nil
-        refresh()
+        wakeWork.forEach { $0.cancel() }
+        wakeWork = [2.0, 5.0].map { delay in
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, delay == 2.0 || !self.connected else { return }
+                self.refresh()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            return work
+        }
     }
 
     // CoreAudio device IDs (and the AVCaptureDevice behind the keep-alive input) die on every
