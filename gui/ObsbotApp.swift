@@ -1035,7 +1035,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             }
             let actual = c.zoom()
             logLine("zoom: default check, camera reads \(actual)")
-            if actual != want, self.clampedDefaultZoom == target {
+            if actual != want, self.clampedDefaultZoom.map({ Int($0) }) == want {
                 c.setZoom(want) // the single retry; not re-verified
                 logLine("zoom: default retry written")
                 self.zoom = Double(want)
@@ -1045,8 +1045,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
-    // Whole numbers only: the camera takes an Int, so the label, the stepper and the camera agree.
-    func setDefaultZoom() { defaultZoom = Double(Int(zoom.rounded())) }
+    // Whole numbers only, truncated like setZoom and the slider label, so the label, the stepper
+    // and the camera agree.
+    func setDefaultZoom() { defaultZoom = Double(Int(zoom)) }
     func clearDefaultZoom() { defaultZoom = nil }
 
     func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
