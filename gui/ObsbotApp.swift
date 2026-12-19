@@ -249,9 +249,10 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // videoQueue.async), so steady-state frames never hop to main: only the first frame after each
     // start does.
     private var previewFrameReported = false
-    // Created once (startPreviewAuthorized, on sessionQueue) and never replaced; assigned before
-    // the output joins the session, so no frame can reach videoQueue before it is set. The frame
-    // delegate matches on it, so a queued frame from any other output cannot claim preview state.
+    // Created once (startPreviewAuthorized, on sessionQueue) and never replaced; assigned on
+    // videoQueue before the output joins the session, so the frame delegate (on videoQueue) always
+    // sees it. The delegate matches on it, so a queued frame from any other output cannot claim
+    // preview state.
     private var previewOutput: AVCaptureVideoDataOutput?
     private var keepAliveFrameReported = false
     var previewMirrorApplied = false // set once mirror is confirmed; reset in stopPreview so a fresh session re-applies
@@ -468,7 +469,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 }
                 let output = AVCaptureVideoDataOutput()
                 output.setSampleBufferDelegate(self, queue: self.videoQueue)
-                self.previewOutput = output
+                self.videoQueue.sync { self.previewOutput = output } // visible to the frame delegate before any frame
                 if self.session.canAddOutput(output) { self.session.addOutput(output) }
                 self.session.commitConfiguration()
                 self.sessionConfigured = true
