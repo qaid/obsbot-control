@@ -190,7 +190,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
     // True when a look is saved and the colour is off it. Contrast and saturation come from the
-    // controller's cache (no slider, so only our own writes or the CLI change them).
+    // controller's cache (no slider, so only this app's own writes change them; the CLI is a
+    // separate process with its own cache).
     var lookDiffers: Bool {
         guard let look, let c = controller else { return false }
         return Int(whiteBalance) != look.whiteBalance || Int(brightness) != look.brightness
@@ -1012,6 +1013,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     // Manual white balance at the look's value, then the other three. Click-driven only.
     private func applyLook(_ l: Look, _ c: VVUVCController) {
+        whiteBalance = Double(l.whiteBalance) // sliders show the look at once, not after the 0.3 s refresh
+        brightness = Double(l.brightness)
         c.setAutoWhiteBalance(false)
         c.setWhiteBalance(l.whiteBalance)
         c.setBright(l.brightness)
@@ -1358,6 +1361,9 @@ struct PanelView: View {
             quitRow
         }
         .frame(width: 300)
+        // Take the full height of the content. The pinned window starts 480 pt tall; a taller panel
+        // was squeezed and the hint Texts (the only views that can shrink) cut to one line with "…".
+        .fixedSize(horizontal: false, vertical: true)
         .background(
             LinearGradient(colors: [Aperture.bgTop, Aperture.bgBottom], startPoint: .top, endPoint: .bottom)
         )
@@ -1608,7 +1614,7 @@ struct PanelView: View {
                     .foregroundColor(Aperture.label)
                     .kerning(0.4)
                 if let look = model.look {
-                    Text("\(look.whiteBalance) K · \(look.brightness)")
+                    Text(verbatim: "\(look.whiteBalance) K · \(look.brightness)") // verbatim: no "5,000" grouping
                         .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
                         .foregroundColor(Aperture.value)
                 } else {
