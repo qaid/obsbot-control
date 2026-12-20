@@ -14,58 +14,78 @@ import IOKit.usb
 import CoreAudio
 import ServiceManagement
 
+// MARK: - Logging
+
+func logLine(_ message: String) {
+    FileHandle.standardError.write((message + "\n").data(using: .utf8)!)
+}
+
 // MARK: - Device discovery (duplicated tiny IOKit lookup from main.m, translated to Swift)
 
 let obsbotVID = 13668
 let obsbotPID = 65275
 
-func findOBSBOTLocationID() -> UInt32 {
+// Walks the USB devices and returns the first non-nil result of `body`, releasing each device.
+func firstUSBDevice<T>(_ body: (io_service_t) -> T?) -> T? {
     let matching = IOServiceMatching(kIOUSBDeviceClassName)
     var iter: io_iterator_t = 0
-    guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return 0 }
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return nil }
     defer { IOObjectRelease(iter) }
-
-    var locationID: UInt32 = 0
     while case let device = IOIteratorNext(iter), device != 0 {
         defer { IOObjectRelease(device) }
-        func prop(_ key: String) -> Any? {
-            IORegistryEntryCreateCFProperty(device, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
-        }
-        let vid = (prop("idVendor") as? Int) ?? 0
-        let pid = (prop("idProduct") as? Int) ?? 0
+        if let result = body(device) { return result }
+    }
+    return nil
+}
+
+func usbProperty(_ device: io_service_t, _ key: String) -> Any? {
+    IORegistryEntryCreateCFProperty(device, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+}
+
+func findOBSBOTLocationID() -> UInt32 {
+    firstUSBDevice { device -> UInt32? in
+        let vid = (usbProperty(device, "idVendor") as? Int) ?? 0
+        let pid = (usbProperty(device, "idProduct") as? Int) ?? 0
         var matches = (vid == obsbotVID && pid == obsbotPID)
-        if !matches, let name = prop("USB Product Name") as? String {
+        if !matches, let name = usbProperty(device, "USB Product Name") as? String {
             matches = name.localizedCaseInsensitiveContains("OBSBOT") || name.localizedCaseInsensitiveContains("Meet 2")
         }
-        if matches, let loc = prop("locationID") as? UInt32 {
-            locationID = loc
-            break
-        }
-    }
-    return locationID
+        return matches ? usbProperty(device, "locationID") as? UInt32 : nil
+    } ?? 0
 }
 
 func findOBSBOTProductName() -> String {
-    let matching = IOServiceMatching(kIOUSBDeviceClassName)
-    var iter: io_iterator_t = 0
-    guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else { return "OBSBOT" }
-    defer { IOObjectRelease(iter) }
-    while case let device = IOIteratorNext(iter), device != 0 {
-        defer { IOObjectRelease(device) }
-        if let name = IORegistryEntryCreateCFProperty(device, "USB Product Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
-           name.localizedCaseInsensitiveContains("OBSBOT") {
-            return name
-        }
-    }
-    return "OBSBOT"
+    firstUSBDevice { device -> String? in
+        guard let name = usbProperty(device, "USB Product Name") as? String,
+              name.localizedCaseInsensitiveContains("OBSBOT") else { return nil }
+        return name
+    } ?? "OBSBOT"
 }
 
 // MARK: - Audio device discovery (ported from main.m's CoreAudio helpers)
 
+func audioAddress(_ selector: AudioObjectPropertySelector,
+                  scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeInput) -> AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+}
+
+func audioGet<T>(_ objID: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeInput, initial: T) -> T {
+    var address = audioAddress(selector, scope: scope)
+    var value = initial
+    var size = UInt32(MemoryLayout<T>.size)
+    withUnsafeMutableBytes(of: &value) { _ = AudioObjectGetPropertyData(objID, &address, 0, nil, &size, $0.baseAddress!) }
+    return value
+}
+
+func audioSet<T>(_ objID: AudioObjectID, _ selector: AudioObjectPropertySelector, _ value: T) {
+    var address = audioAddress(selector)
+    var v = value
+    withUnsafeBytes(of: &v) { _ = AudioObjectSetPropertyData(objID, &address, 0, nil, UInt32(MemoryLayout<T>.size), $0.baseAddress!) }
+}
+
 func findOBSBOTAudioDeviceID() -> AudioObjectID {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                              mElement: kAudioObjectPropertyElementMain)
+    var address = audioAddress(kAudioHardwarePropertyDevices, scope: kAudioObjectPropertyScopeGlobal)
     var size: UInt32 = 0
     guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return 0 }
     let count = Int(size) / MemoryLayout<AudioObjectID>.size
@@ -73,9 +93,7 @@ func findOBSBOTAudioDeviceID() -> AudioObjectID {
     guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr else { return 0 }
 
     for id in ids {
-        var nameAddr = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
-                                                   mScope: kAudioObjectPropertyScopeGlobal,
-                                                   mElement: kAudioObjectPropertyElementMain)
+        var nameAddr = audioAddress(kAudioObjectPropertyName, scope: kAudioObjectPropertyScopeGlobal)
         var nameRef: Unmanaged<CFString>? = nil
         var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         guard AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSize, &nameRef) == noErr,
@@ -83,9 +101,7 @@ func findOBSBOTAudioDeviceID() -> AudioObjectID {
         guard name.localizedCaseInsensitiveContains("OBSBOT") else { continue }
 
         // Confirm it has input channels.
-        var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
-                                                     mScope: kAudioObjectPropertyScopeInput,
-                                                     mElement: kAudioObjectPropertyElementMain)
+        var streamAddr = audioAddress(kAudioDevicePropertyStreamConfiguration)
         var streamSize: UInt32 = 0
         guard AudioObjectGetPropertyDataSize(id, &streamAddr, 0, nil, &streamSize) == noErr, streamSize > 0 else { continue }
 
@@ -95,49 +111,37 @@ func findOBSBOTAudioDeviceID() -> AudioObjectID {
 }
 
 func audioHasProperty(_ objID: AudioObjectID, _ selector: AudioObjectPropertySelector) -> Bool {
-    var address = AudioObjectPropertyAddress(mSelector: selector,
-                                              mScope: kAudioObjectPropertyScopeInput,
-                                              mElement: kAudioObjectPropertyElementMain)
+    var address = audioAddress(selector)
     return AudioObjectHasProperty(objID, &address)
 }
 
-func audioGetVolume(_ objID: AudioObjectID) -> Float32 {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                              mScope: kAudioObjectPropertyScopeInput,
-                                              mElement: kAudioObjectPropertyElementMain)
-    var value: Float32 = 0
-    var size = UInt32(MemoryLayout<Float32>.size)
-    AudioObjectGetPropertyData(objID, &address, 0, nil, &size, &value)
-    return value
-}
+func audioGetVolume(_ objID: AudioObjectID) -> Float32 { audioGet(objID, kAudioDevicePropertyVolumeScalar, initial: Float32(0)) }
+func audioSetVolume(_ objID: AudioObjectID, _ value: Float32) { audioSet(objID, kAudioDevicePropertyVolumeScalar, value) }
+func audioGetMute(_ objID: AudioObjectID) -> Bool { audioGet(objID, kAudioDevicePropertyMute, initial: UInt32(0)) == 1 }
+func audioSetMute(_ objID: AudioObjectID, _ mute: Bool) { audioSet(objID, kAudioDevicePropertyMute, UInt32(mute ? 1 : 0)) }
 
-func audioSetVolume(_ objID: AudioObjectID, _ value: Float32) {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
-                                              mScope: kAudioObjectPropertyScopeInput,
-                                              mElement: kAudioObjectPropertyElementMain)
-    var v = value
-    AudioObjectSetPropertyData(objID, &address, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
-}
-
-func audioGetMute(_ objID: AudioObjectID) -> Bool {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
-                                              mScope: kAudioObjectPropertyScopeInput,
-                                              mElement: kAudioObjectPropertyElementMain)
-    var value: UInt32 = 0
-    var size = UInt32(MemoryLayout<UInt32>.size)
-    AudioObjectGetPropertyData(objID, &address, 0, nil, &size, &value)
-    return value == 1
-}
-
-func audioSetMute(_ objID: AudioObjectID, _ mute: Bool) {
-    var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
-                                              mScope: kAudioObjectPropertyScopeInput,
-                                              mElement: kAudioObjectPropertyElementMain)
-    var value: UInt32 = mute ? 1 : 0
-    AudioObjectSetPropertyData(objID, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &value)
+// Runs `granted` when access to `media` is (or becomes) authorized, else `denied`. The answer to
+// a permission prompt arrives on main.
+func withAccess(_ media: AVMediaType, granted: @escaping () -> Void, denied: @escaping () -> Void) {
+    switch AVCaptureDevice.authorizationStatus(for: media) {
+    case .authorized:
+        granted()
+    case .notDetermined:
+        AVCaptureDevice.requestAccess(for: media) { ok in
+            DispatchQueue.main.async { ok ? granted() : denied() }
+        }
+    default:
+        denied()
+    }
 }
 
 // MARK: - Model
+
+// Holds only the meter level, so the 20 Hz updates re-evaluate MicLevelMeter alone and not the
+// whole PanelView (which observes CameraModel).
+final class MicLevelState: ObservableObject {
+    @Published var level: Double = 0 // 0...1, smoothed (fast attack / slow release)
+}
 
 enum PreviewState {
     case idle          // panel closed, session stopped
@@ -181,7 +185,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // ponytail: AVCaptureAudioChannel.averagePowerLevel is peak-ish dBFS already smoothed by
     // AVFoundation internally; polling it on a timer is far simpler than writing our own
     // RMS/peak accumulator over raw CMSampleBuffers, and it's plenty accurate for a UI meter.
-    @Published var micLevel: Double = 0 // 0...1, smoothed (fast attack / slow release)
+    let micMeter = MicLevelState()
     private let audioSession = AVCaptureSession()
     private var audioSessionConfigured = false
     private var audioChannel: AVCaptureAudioChannel?
@@ -228,7 +232,16 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     @Published var previewState: PreviewState = .idle
     let session = AVCaptureSession()
     private var sessionConfigured = false
-    private var loggedFirstFrame = false
+    // Frame-delegate flags. Read and written ONLY on videoQueue (reset via resetPreviewFrameFlag /
+    // videoQueue.async), so steady-state frames never hop to main: only the first frame after each
+    // start does.
+    private var previewFrameReported = false
+    // Created once (startPreviewAuthorized, on sessionQueue) and never replaced; assigned on
+    // videoQueue before the output joins the session, so the frame delegate (on videoQueue) always
+    // sees it. The delegate matches on it, so a queued frame from any other output cannot claim
+    // preview state.
+    private var previewOutput: AVCaptureVideoDataOutput?
+    private var keepAliveFrameReported = false
     var previewMirrorApplied = false // set once mirror is confirmed; reset in stopPreview so a fresh session re-applies
     private var frameTimeoutWork: DispatchWorkItem?
     private let videoQueue = DispatchQueue(label: "obsbot.preview") // sample-buffer delegate callbacks ONLY
@@ -291,18 +304,16 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // its IsRunningSomewhere listener bound to a dead ID and never reacts again. Lives for the
     // app's lifetime; never removed.
     private func installDeviceListListener() {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
-                                                  mScope: kAudioObjectPropertyScopeGlobal,
-                                                  mElement: kAudioObjectPropertyElementMain)
+        var address = audioAddress(kAudioHardwarePropertyDevices, scope: kAudioObjectPropertyScopeGlobal)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             DispatchQueue.main.async { self?.handleDeviceListChanged() }
         }
         let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, micListenerQueue, block)
         guard status == noErr else {
-            FileHandle.standardError.write("devices: failed to install list listener, status=\(status)\n".data(using: .utf8)!)
+            logLine("devices: failed to install list listener, status=\(status)")
             return
         }
-        FileHandle.standardError.write("devices: list listener installed\n".data(using: .utf8)!)
+        logLine("devices: list listener installed")
     }
 
     private func handleDeviceListChanged() {
@@ -311,7 +322,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         // teardown would silence the mic and blink the light for no reason.
         let newID = findOBSBOTAudioDeviceID()
         guard newID != audioDeviceID else { return }
-        FileHandle.standardError.write("devices: OBSBOT audio ID \(audioDeviceID) -> \(newID), re-discovering\n".data(using: .utf8)!)
+        logLine("devices: OBSBOT audio ID \(audioDeviceID) -> \(newID), re-discovering")
         // Drop the keep-alive graph: its AVCaptureDeviceInput references the old device object.
         pendingKeepAliveStop?.cancel()
         pendingKeepAliveStop = nil
@@ -357,7 +368,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             self.handleEscape()
             return nil // swallow so it doesn't beep/propagate further
         }
-        FileHandle.standardError.write("esc: monitor installed\n".data(using: .utf8)!)
+        logLine("esc: monitor installed")
     }
 
     private func removeEscapeMonitor() {
@@ -370,7 +381,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             // Same path as clicking the pin button to unpin: keeps `pinned` and the popover's
             // dismissal logic coherent instead of just calling pinWindow?.close() directly.
             setPinned(false)
-            FileHandle.standardError.write("esc: unpinned floating window\n".data(using: .utf8)!)
+            logLine("esc: unpinned floating window")
         } else {
             for w in NSApp.windows where w.isVisible && w.className.contains("MenuBarExtra") {
                 w.close()
@@ -378,23 +389,12 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             if let key = NSApp.keyWindow, key !== pinWindow {
                 key.close()
             }
-            FileHandle.standardError.write("esc: dismissed popover\n".data(using: .utf8)!)
+            logLine("esc: dismissed popover")
         }
     }
 
     func startPreview() {
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            startPreviewAuthorized()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                DispatchQueue.main.async {
-                    granted ? self.startPreviewAuthorized() : (self.previewState = .denied)
-                }
-            }
-        default:
-            previewState = .denied
-        }
+        withAccess(.video, granted: startPreviewAuthorized, denied: { self.previewState = .denied })
     }
 
     private func findCaptureDevice() -> AVCaptureDevice? {
@@ -408,7 +408,6 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func startPreviewAuthorized() {
         guard visiblePanels > 0 else { return } // panel may have closed while permission prompt was up
         previewState = .starting
-        loggedFirstFrame = false
         sessionQueue.async { [weak self] in
             guard let self else { return }
             if !self.sessionConfigured {
@@ -429,10 +428,14 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 }
                 let output = AVCaptureVideoDataOutput()
                 output.setSampleBufferDelegate(self, queue: self.videoQueue)
+                self.videoQueue.sync { self.previewOutput = output } // visible to the frame delegate before any frame
                 if self.session.canAddOutput(output) { self.session.addOutput(output) }
                 self.session.commitConfiguration()
                 self.sessionConfigured = true
             }
+            // In order with the start: the next frame is a first frame. Queued on videoQueue behind
+            // any frames of a closed session still waiting there; those see the flag set and do nothing.
+            self.resetPreviewFrameFlag()
             self.session.startRunning()
         }
 
@@ -491,13 +494,13 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 }
                 connection.automaticallyAdjustsVideoMirroring = false
                 connection.isVideoMirrored = true
-                FileHandle.standardError.write("mirror: connection.isVideoMirrored=\(connection.isVideoMirrored)\n".data(using: .utf8)!)
+                logLine("mirror: connection.isVideoMirrored=\(connection.isVideoMirrored)")
                 DispatchQueue.main.async { self.previewMirrorApplied = true }
             } else {
                 DispatchQueue.main.async {
                     guard hostView.layer?.sublayerTransform.m11 != -1 else { return }
                     hostView.layer?.sublayerTransform = CATransform3DMakeScale(-1, 1, 1)
-                    FileHandle.standardError.write("mirror: applied container transform (connection unavailable or unsupported)\n".data(using: .utf8)!)
+                    logLine("mirror: applied container transform (connection unavailable or unsupported)")
                     self.previewMirrorApplied = true
                 }
             }
@@ -506,6 +509,12 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     @objc private func sessionRuntimeError(_ note: Notification) {
         DispatchQueue.main.async { self.previewState = .inUse }
+        // Re-arm so the next frame (if the session recovers) flips the state back to .running.
+        sessionQueue.async { self.resetPreviewFrameFlag() }
+    }
+
+    private func resetPreviewFrameFlag() {
+        videoQueue.async { self.previewFrameReported = false }
     }
 
     // MARK: Mic level meter
@@ -521,17 +530,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     func startMicLevelMeter() {
         guard micAvailable else { return } // no OBSBOT audio device: hide/skip gracefully
         let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        FileHandle.standardError.write("meter: mic authorization status=\(status.rawValue)\n".data(using: .utf8)!)
-        switch status {
-        case .authorized:
-            startMicLevelMeterAuthorized()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
-                DispatchQueue.main.async { if granted { self.startMicLevelMeterAuthorized() } }
-            }
-        default:
-            break // denied/restricted: meter just stays at 0, no crash
-        }
+        logLine("meter: mic authorization status=\(status.rawValue)")
+        // denied/restricted: meter just stays at 0, no crash
+        withAccess(.audio, granted: startMicLevelMeterAuthorized, denied: {})
     }
 
     private func startMicLevelMeterAuthorized() {
@@ -564,7 +565,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
         RunLoop.main.add(timer, forMode: .common)
         levelTimer = timer
-        FileHandle.standardError.write("meter: audio tap running\n".data(using: .utf8)!)
+        logLine("meter: audio tap running")
     }
 
     func stopMicLevelMeter() {
@@ -573,7 +574,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if audioSessionConfigured {
             sessionQueue.async { self.audioSession.stopRunning() }
         }
-        micLevel = 0
+        micMeter.level = 0
     }
 
     private func pollMicLevel() {
@@ -583,34 +584,37 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         let normalized = Double(max(0, min(1, (db + 60) / 60))) // -60dB..0dB -> 0..1, clamps quiet noise floor to 0
         // Smooth: fast attack (jump up quickly) so transients read immediately, slow release
         // (decay gradually) so the meter doesn't flicker between polls.
-        if normalized > micLevel {
-            micLevel = normalized
+        if normalized > micMeter.level {
+            micMeter.level = normalized
         } else {
-            micLevel = micLevel * 0.85 + normalized * 0.15
+            micMeter.level = micMeter.level * 0.85 + normalized * 0.15
         }
     }
 
+    // Runs on videoQueue for EVERY frame, preview and keep-alive. Each output reports once per
+    // start (flags above); everything after that returns here without touching main.
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
+        // Only preview-output frames drive state recovery, matched positively on previewOutput;
+        // keep-alive frames must not claim the preview is live (the keep-alive session delivers
+        // frames independently of the preview session), and a frame from any other output (for
+        // example a replaced keep-alive output) is ignored.
+        if output === keepAliveOutput {
+            guard !keepAliveFrameReported else { return }
+            keepAliveFrameReported = true
+            logLine("keepalive: session running / frame received")
+            return
+        }
+        guard output === previewOutput, !previewFrameReported else { return }
+        previewFrameReported = true
+        logLine("preview: first frame received")
         DispatchQueue.main.async {
-            // Only preview-output frames drive state recovery; keep-alive frames must not claim
-            // the preview is live (the keep-alive session delivers frames independently of the
-            // preview session). A preview frame is ground truth: the camera is ours and working,
-            // so recover even if the 5s timeout already flipped us to .inUse (a late first frame
-            // on the OBSBOT's cold start). Guard against .idle/.denied so a stray frame arriving
-            // after stopPreview can't resurrect a torn-down preview.
-            if output !== self.keepAliveOutput {
-                if self.previewState == .starting || self.previewState == .inUse {
-                    self.previewState = .running
-                }
-                if !self.loggedFirstFrame {
-                    self.loggedFirstFrame = true
-                    FileHandle.standardError.write("preview: first frame received\n".data(using: .utf8)!)
-                }
-            }
-            if output === self.keepAliveOutput, !self.loggedKeepAliveFrame {
-                self.loggedKeepAliveFrame = true
-                FileHandle.standardError.write("keepalive: session running / frame received\n".data(using: .utf8)!)
+            // A preview frame is ground truth: the camera is ours and working, so recover even if
+            // the 5s timeout already flipped us to .inUse (a late first frame on the OBSBOT's cold
+            // start). Guard against .idle/.denied so a stray frame arriving after stopPreview can't
+            // resurrect a torn-down preview.
+            if self.previewState == .starting || self.previewState == .inUse {
+                self.previewState = .running
             }
         }
     }
@@ -653,7 +657,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 try SMAppService.mainApp.unregister()
             }
         } catch {
-            FileHandle.standardError.write("launchAtLogin: failed to \(on ? "register" : "unregister") (\(error)); reverting toggle to actual status\n".data(using: .utf8)!)
+            logLine("launchAtLogin: failed to \(on ? "register" : "unregister") (\(error)); reverting toggle to actual status")
             // Don't leave the UI showing a state that didn't actually take effect.
             launchAtLogin = CameraModel.isLoginItemEnabled
         }
@@ -662,34 +666,30 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func installMicRunningSomewhereListener() {
         guard !micRunningSomewhereListenerInstalled, audioDeviceID != 0 else {
             if audioDeviceID == 0 {
-                FileHandle.standardError.write("keepalive: no OBSBOT audio device, toggle has nothing to listen to\n".data(using: .utf8)!)
+                logLine("keepalive: no OBSBOT audio device, toggle has nothing to listen to")
             }
             return
         }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                                  mScope: kAudioObjectPropertyScopeGlobal,
-                                                  mElement: kAudioObjectPropertyElementMain)
+        var address = audioAddress(kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeGlobal)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             DispatchQueue.main.async { self?.handleMicRunningSomewhereChanged() }
         }
         let status = AudioObjectAddPropertyListenerBlock(audioDeviceID, &address, micListenerQueue, block)
         guard status == noErr else {
-            FileHandle.standardError.write("keepalive: failed to install IsRunningSomewhere listener, status=\(status)\n".data(using: .utf8)!)
+            logLine("keepalive: failed to install IsRunningSomewhere listener, status=\(status)")
             return
         }
         micListenerBlock = block
         micListenerDeviceID = audioDeviceID
         micRunningSomewhereListenerInstalled = true
-        FileHandle.standardError.write("keepalive: listener installed\n".data(using: .utf8)!)
+        logLine("keepalive: listener installed")
         // Poll once now in case the mic is already in use when the toggle turns on.
         handleMicRunningSomewhereChanged()
     }
 
     private func removeMicRunningSomewhereListener() {
         guard micRunningSomewhereListenerInstalled, let block = micListenerBlock, micListenerDeviceID != 0 else { return }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                                  mScope: kAudioObjectPropertyScopeGlobal,
-                                                  mElement: kAudioObjectPropertyElementMain)
+        var address = audioAddress(kAudioDevicePropertyDeviceIsRunningSomewhere, scope: kAudioObjectPropertyScopeGlobal)
         // Must pass the SAME block reference (and the device ID it was registered against, which
         // may differ from the current audioDeviceID if the device was replugged since) that was
         // given to AudioObjectAddPropertyListenerBlock — CoreAudio matches by block identity, so a
@@ -698,19 +698,14 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         micListenerBlock = nil
         micListenerDeviceID = 0
         micRunningSomewhereListenerInstalled = false
-        FileHandle.standardError.write("keepalive: listener removed\n".data(using: .utf8)!)
+        logLine("keepalive: listener removed")
     }
 
     private func handleMicRunningSomewhereChanged() {
         guard audioDeviceID != 0 else { return }
-        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                                                  mScope: kAudioObjectPropertyScopeGlobal,
-                                                  mElement: kAudioObjectPropertyElementMain)
-        var value: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        AudioObjectGetPropertyData(audioDeviceID, &address, 0, nil, &size, &value)
-        let running = value == 1
-        FileHandle.standardError.write("keepalive: IsRunningSomewhere=\(running)\n".data(using: .utf8)!)
+        let running = audioGet(audioDeviceID, kAudioDevicePropertyDeviceIsRunningSomewhere,
+                               scope: kAudioObjectPropertyScopeGlobal, initial: UInt32(0)) == 1
+        logLine("keepalive: IsRunningSomewhere=\(running)")
         if running {
             pendingKeepAliveStop?.cancel()
             pendingKeepAliveStop = nil
@@ -728,30 +723,15 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     }
 
     private var keepAliveOutput: AVCaptureVideoDataOutput?
-    private var loggedKeepAliveFrame = false
 
     private func startKeepAliveSession() {
         guard keepMicLiveDuringCalls, !keepAliveRunning else { return }
-        switch AVCaptureDevice.authorizationStatus(for: .video) {
-        case .authorized:
-            startKeepAliveSessionAuthorized()
-        case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                DispatchQueue.main.async {
-                    if granted {
-                        self.startKeepAliveSessionAuthorized()
-                    } else {
-                        // Can't run without permission: don't silently wedge the toggle in an "on
-                        // but broken" state — flip it back off so the UI reflects reality.
-                        self.setKeepMicLiveDuringCalls(false)
-                        FileHandle.standardError.write("keepalive: camera permission denied, toggle reset off\n".data(using: .utf8)!)
-                    }
-                }
-            }
-        default:
-            setKeepMicLiveDuringCalls(false)
-            FileHandle.standardError.write("keepalive: camera permission unavailable, toggle reset off\n".data(using: .utf8)!)
-        }
+        withAccess(.video, granted: startKeepAliveSessionAuthorized, denied: {
+            // Can't run without permission: don't silently wedge the toggle in an "on
+            // but broken" state — flip it back off so the UI reflects reality.
+            self.setKeepMicLiveDuringCalls(false)
+            logLine("keepalive: camera permission denied or unavailable, toggle reset off")
+        })
     }
 
     // Must be called on sessionQueue. Builds the keep-alive session's capture graph (device
@@ -762,7 +742,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     private func configureKeepAliveSessionIfNeeded() -> Bool {
         if keepAliveConfigured { return true }
         guard let device = findCaptureDevice() else {
-            FileHandle.standardError.write("keepalive: no OBSBOT video device found\n".data(using: .utf8)!)
+            logLine("keepalive: no OBSBOT video device found")
             return false
         }
         keepAliveSession.beginConfiguration()
@@ -775,31 +755,31 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             keepAliveSession.addInput(input)
         } catch {
             keepAliveSession.commitConfiguration()
-            FileHandle.standardError.write("keepalive: could not attach video input (\(error)); leaving mic possibly silent, toggle stays on and will retry on the next IsRunningSomewhere change\n".data(using: .utf8)!)
+            logLine("keepalive: could not attach video input (\(error)); leaving mic possibly silent, toggle stays on and will retry on the next IsRunningSomewhere change")
             return false
         }
         // Throwaway output, no preview layer, no window: this session exists purely to keep
         // the camera's video pipeline open so the mic carries real audio.
         let output = AVCaptureVideoDataOutput()
         output.setSampleBufferDelegate(self, queue: videoQueue)
+        videoQueue.sync { keepAliveOutput = output } // visible to the frame delegate before any frame, like previewOutput
         if keepAliveSession.canAddOutput(output) { keepAliveSession.addOutput(output) }
         keepAliveSession.commitConfiguration()
-        keepAliveOutput = output
         keepAliveConfigured = true
         return true
     }
 
     private func startKeepAliveSessionAuthorized() {
         guard keepMicLiveDuringCalls, !keepAliveRunning else { return }
-        loggedKeepAliveFrame = false
         keepAliveRunning = true
-        FileHandle.standardError.write("keepalive: session starting\n".data(using: .utf8)!)
+        logLine("keepalive: session starting")
         sessionQueue.async { [weak self] in
             guard let self else { return }
             guard self.configureKeepAliveSessionIfNeeded() else {
                 DispatchQueue.main.async { self.keepAliveRunning = false }
                 return
             }
+            self.videoQueue.async { self.keepAliveFrameReported = false } // in order with the start
             self.keepAliveSession.startRunning()
         }
     }
@@ -808,7 +788,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         guard keepAliveRunning else { return }
         keepAliveRunning = false
         sessionQueue.async { self.keepAliveSession.stopRunning() }
-        FileHandle.standardError.write("keepalive: session stopped\n".data(using: .utf8)!)
+        logLine("keepalive: session stopped")
     }
 
     #if DEBUG
@@ -851,7 +831,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             let priorKey = NSApp.keyWindow
             bringPinWindowForward()
             panelAppeared() // window content counts as a visible panel (orderOut won't fire onDisappear)
-            FileHandle.standardError.write("pin: floating window shown, level==.floating: \(pinWindow?.level == .floating)\n".data(using: .utf8)!)
+            logLine("pin: floating window shown, level==.floating: \(pinWindow?.level == .floating)")
             // Dismiss the MenuBarExtra popover so only the floating window remains visible.
             // MenuBarExtra(.window) has no public dismiss API, so we close its NSWindow directly:
             // it's the key/frontmost app window that isn't our own pin window.
@@ -864,7 +844,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             if let priorKey, priorKey !== pinWindow {
                 priorKey.close()
             }
-            FileHandle.standardError.write("pin: popover dismissed\n".data(using: .utf8)!)
+            logLine("pin: popover dismissed")
         } else if pinWindow?.isVisible == true {
             pinWindow?.orderOut(nil)
             // Activation was taken in bringPinWindowForward(); hand focus back to the app the user was in.
@@ -879,7 +859,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // just floats until dismissed instead of closing on click-away. If it's already pinned, bring
     // it forward rather than no-op (setPinned early-returns when the state is unchanged).
     func showPanel() {
-        refresh()
+        refreshOnOpen()
         if pinned {
             bringPinWindowForward()
         } else {
@@ -887,8 +867,20 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         }
     }
 
+    // One launch or panel open reaches refresh() from several places (init, showPanel, then the
+    // new window's onAppear), each doing IOKit discovery and UVC reads. The open paths call this
+    // instead: it skips when a refresh just ran, so one open costs one refresh. A later open is
+    // well past the window and runs refresh() again (which re-reads the controller's cache, not the
+    // camera). It never skips while disconnected, so a missing camera is retried on every open.
+    // init and the delayed refreshes after setAuto and reset call refresh() directly.
+    private var lastRefresh: TimeInterval = -.infinity // systemUptime: not affected by clock changes
+    func refreshOnOpen() {
+        if !connected || ProcessInfo.processInfo.systemUptime - lastRefresh > 1.0 { refresh() }
+    }
+
     // Connect (or reconnect) and pull live values from the camera.
     func refresh() {
+        defer { lastRefresh = ProcessInfo.processInfo.systemUptime } // stamped at the end: a slow refresh still coalesces the open
         if controller == nil {
             let loc = findOBSBOTLocationID()
             if loc != 0, let c = VVUVCController(locationID: loc) {
@@ -924,7 +916,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         // Auto reflects the camera's actual state: all three auto-capable controls in auto.
         autoMode = c.autoFocus() && c.autoWhiteBalance() && c.autoExposureMode() != UVC_AEMode_Manual
 
-        FileHandle.standardError.write("obsbot-gui: connected to \(deviceName), zoom=\(Int(zoom)) exposure=\(Int(exposure)) wb=\(Int(whiteBalance))K bright=\(Int(brightness))\n".data(using: .utf8)!)
+        logLine("obsbot-gui: connected to \(deviceName), zoom=\(Int(zoom)) exposure=\(Int(exposure)) wb=\(Int(whiteBalance))K bright=\(Int(brightness))")
 
         refreshMic()
     }
@@ -942,7 +934,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         micAvailable = true
         micVolume = Double(audioGetVolume(id) * 100)
         micMuted = audioHasProperty(id, kAudioDevicePropertyMute) ? audioGetMute(id) : false
-        FileHandle.standardError.write("mic: found OBSBOT audio device, volume=\(Int(micVolume.rounded()))% muted=\(micMuted)\n".data(using: .utf8)!)
+        logLine("mic: found OBSBOT audio device, volume=\(Int(micVolume.rounded()))% muted=\(micMuted)")
 
         // The audio device ID is ephemeral (re-plugs get a new one), so re-arm the keep-alive
         // listener against the fresh ID whenever the toggle is already on. Remove the OLD
@@ -1199,8 +1191,10 @@ struct ApertureSlider: View {
 // MARK: - Mic level meter (thin horizontal bar; amber fill, hotter tone near clipping)
 
 struct MicLevelMeter: View {
-    let level: Double // 0...1
+    // Observed here (not on CameraModel) so only the meter redraws at 20 Hz.
+    @ObservedObject var meter: MicLevelState
     let dimmed: Bool
+    private var level: Double { meter.level }
 
     private let height: CGFloat = 5
     private let hotThreshold: Double = 0.85
@@ -1298,7 +1292,7 @@ struct PanelView: View {
             LinearGradient(colors: [Aperture.bgTop, Aperture.bgBottom], startPoint: .top, endPoint: .bottom)
         )
         .onAppear {
-            model.refresh()
+            model.refreshOnOpen()
             model.refreshLaunchAtLogin()
             if countsAppearance { model.panelAppeared() }
         }
@@ -1308,6 +1302,8 @@ struct PanelView: View {
         // ponytail: MenuBarExtra's window supplies its own corner radius and shadow;
         // forcing an exact 16px transparent-corner popover isn't worth the NSWindow surgery.
     }
+
+    private var hairline: some View { Rectangle().fill(Aperture.hairline).frame(height: 1) }
 
     // Preview area: 300x169 (16:9), warm placeholder states instead of a black slab.
     private var previewArea: some View {
@@ -1348,7 +1344,7 @@ struct PanelView: View {
         VStack(alignment: .leading, spacing: 0) {
             previewArea
 
-            Rectangle().fill(Aperture.hairline).frame(height: 1)
+            hairline
 
             // Header: device name + status line + pin
             HStack(alignment: .top) {
@@ -1384,7 +1380,7 @@ struct PanelView: View {
             // Button's own tap gesture still wins over this for its own hit area.
             .modifier(WindowDragIfAvailable())
 
-            Rectangle().fill(Aperture.hairline).frame(height: 1)
+            hairline
 
             VStack(spacing: 16) {
                 ApertureSlider(label: "ZOOM", value: $model.zoom, range: model.zoomRange,
@@ -1400,7 +1396,7 @@ struct PanelView: View {
             .padding(.vertical, 16)
 
             if model.micAvailable {
-                Rectangle().fill(Aperture.hairline).frame(height: 1)
+                hairline
 
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 12) {
@@ -1423,9 +1419,9 @@ struct PanelView: View {
                     // to other apps, not our own monitoring tap, so the meter keeps reading input
                     // level while muted (dimmed) rather than forcing it to 0 — that's more useful for
                     // confirming the mic still hears you before you unmute.
-                    MicLevelMeter(level: model.micLevel, dimmed: model.micMuted)
+                    MicLevelMeter(meter: model.micMeter, dimmed: model.micMuted)
 
-                    Rectangle().fill(Aperture.hairline).frame(height: 1)
+                    hairline
                         .padding(.top, 2)
 
                     Toggle(isOn: Binding(
@@ -1448,7 +1444,7 @@ struct PanelView: View {
                 .padding(.vertical, 14)
             }
 
-            Rectangle().fill(Aperture.hairline).frame(height: 1)
+            hairline
 
             Toggle(isOn: Binding(
                 get: { model.launchAtLogin },
@@ -1462,7 +1458,7 @@ struct PanelView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
 
-            Rectangle().fill(Aperture.hairline).frame(height: 1)
+            hairline
 
             HStack(spacing: 10) {
                 Button(action: { model.setAuto(!model.autoMode) }) {
@@ -1502,7 +1498,7 @@ struct PanelView: View {
     // is a rare utility action, not a primary control.
     private var quitRow: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Rectangle().fill(Aperture.hairline).frame(height: 1)
+            hairline
             Button(action: { NSApplication.shared.terminate(nil) }) {
                 HStack(spacing: 6) {
                     Image(systemName: "power")
@@ -1559,7 +1555,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        FileHandle.standardError.write("reopen: applicationShouldHandleReopen fired (hasVisibleWindows=\(flag))\n".data(using: .utf8)!)
+        logLine("reopen: applicationShouldHandleReopen fired (hasVisibleWindows=\(flag))")
         CameraModel.current?.showPanel()
         return true
     }
@@ -1596,7 +1592,7 @@ struct ObsbotApp: App {
                                                     timestamp: ProcessInfo.processInfo.systemUptime,
                                                     windowNumber: 0, context: nil, characters: "\u{1b}",
                                                     charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53) {
-                    FileHandle.standardError.write("esc-test: posting synthetic Escape keyDown\n".data(using: .utf8)!)
+                    logLine("esc-test: posting synthetic Escape keyDown")
                     NSApp.postEvent(escEvent, atStart: true)
                 }
             }
@@ -1623,7 +1619,7 @@ struct ObsbotApp: App {
             for i in 0..<4 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5 + Double(i) * 0.3) {
                     let on = i % 2 == 0
-                    FileHandle.standardError.write("keepalive-rapid: toggling \(on)\n".data(using: .utf8)!)
+                    logLine("keepalive-rapid: toggling \(on)")
                     m.setKeepMicLiveDuringCalls(on)
                     if on { m.startKeepAliveSessionForTest() }
                 }
