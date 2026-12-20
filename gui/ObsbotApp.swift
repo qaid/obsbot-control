@@ -433,7 +433,9 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 self.session.commitConfiguration()
                 self.sessionConfigured = true
             }
-            self.resetPreviewFrameFlag() // in order with the start: the next frame is a first frame
+            // In order with the start: the next frame is a first frame. Queued on videoQueue behind
+            // any frames of a closed session still waiting there; those see the flag set and do nothing.
+            self.resetPreviewFrameFlag()
             self.session.startRunning()
         }
 
@@ -453,12 +455,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func stopPreview() {
         frameTimeoutWork?.cancel()
-        // The reset is queued on videoQueue only after stopRunning returns, behind any frames of
-        // the closing session still waiting there; those see the flag set and do nothing.
-        sessionQueue.async {
-            self.session.stopRunning()
-            self.resetPreviewFrameFlag()
-        }
+        sessionQueue.async { self.session.stopRunning() }
         previewState = .idle
         previewMirrorApplied = false // reset so the next preview session re-applies mirroring
     }
@@ -774,7 +771,6 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     private func startKeepAliveSessionAuthorized() {
         guard keepMicLiveDuringCalls, !keepAliveRunning else { return }
-        videoQueue.async { self.keepAliveFrameReported = false }
         keepAliveRunning = true
         logLine("keepalive: session starting")
         sessionQueue.async { [weak self] in
@@ -783,6 +779,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
                 DispatchQueue.main.async { self.keepAliveRunning = false }
                 return
             }
+            self.videoQueue.async { self.keepAliveFrameReported = false } // in order with the start
             self.keepAliveSession.startRunning()
         }
     }
@@ -883,7 +880,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     // Connect (or reconnect) and pull live values from the camera.
     func refresh() {
-        lastRefresh = ProcessInfo.processInfo.systemUptime
+        defer { lastRefresh = ProcessInfo.processInfo.systemUptime } // stamped at the end: a slow refresh still coalesces the open
         if controller == nil {
             let loc = findOBSBOTLocationID()
             if loc != 0, let c = VVUVCController(locationID: loc) {
