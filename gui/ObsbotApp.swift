@@ -175,23 +175,12 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     @Published var autoMode = true
 
-    // MARK: Saved colour look (white balance, brightness, contrast, saturation)
-    // The operator saves it once; Auto On and Reset write it back. It is NEVER applied at launch,
-    // connect, replug or wake: the camera overwrites a write made before the video stream starts
-    // (checked 20 Dec), so only a click while the panel is open applies it.
-    struct Look: Equatable {
+    // MARK: Saved colour look. Written back only on a click (Auto On, Reset), never at launch,
+    // connect, replug or wake: the camera overwrites a write made before its video stream starts.
+    struct Look {
         var whiteBalance: Int, brightness: Int, contrast: Int, saturation: Int
         var dict: [String: Int] {
             ["wb": whiteBalance, "brightness": brightness, "contrast": contrast, "saturation": saturation]
-        }
-        init(whiteBalance: Int, brightness: Int, contrast: Int, saturation: Int) {
-            self.whiteBalance = whiteBalance; self.brightness = brightness
-            self.contrast = contrast; self.saturation = saturation
-        }
-        // Any missing key reads as "no look".
-        init?(_ d: [String: Int]?) {
-            guard let d, let w = d["wb"], let b = d["brightness"], let c = d["contrast"], let s = d["saturation"] else { return nil }
-            self.init(whiteBalance: w, brightness: b, contrast: c, saturation: s)
         }
     }
     @Published var look: Look? = Look(UserDefaults.standard.dictionary(forKey: "savedLook") as? [String: Int]) {
@@ -200,10 +189,12 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             else { UserDefaults.standard.removeObject(forKey: "savedLook") }
         }
     }
-    // True when a look is saved and the sliders' white balance or brightness is off it.
+    // True when a look is saved and the colour is off it. Contrast and saturation come from the
+    // controller's cache (no slider, so only our own writes or the CLI change them).
     var lookDiffers: Bool {
-        guard let look else { return false }
+        guard let look, let c = controller else { return false }
         return Int(whiteBalance) != look.whiteBalance || Int(brightness) != look.brightness
+            || c.contrast() != look.contrast || c.saturation() != look.saturation
     }
 
     // MARK: Mic (CoreAudio, mirrors the CLI's OBSBOT audio device lookup)
@@ -1002,7 +993,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func setWhiteBalance(_ v: Double) {
         guard let c = controller else { return }
-        if c.autoWhiteBalance() || look != nil { c.setAutoWhiteBalance(false); autoMode = false }
+        if c.autoWhiteBalance() { c.setAutoWhiteBalance(false); autoMode = false }
+        else if look != nil { autoMode = false } // auto white balance is already off with a look
         c.setWhiteBalance(Int(v))
     }
 
@@ -1011,14 +1003,11 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         if look != nil { autoMode = false } // with a look, moving brightness leaves "on the look"
     }
 
-    // Auto reflects the camera's actual state. Without a look: all three auto-capable controls
-    // in auto. With a look: focus and exposure in auto, and colour equal to the look (auto white
-    // balance is off then, by design).
+    // With a look, Auto On = focus and exposure auto, auto white balance off, colour equal to the look.
     private func recomputeAutoMode() {
         guard let c = controller else { return }
         let fe = c.autoFocus() && c.autoExposureMode() != UVC_AEMode_Manual
-        if let look { autoMode = fe && Int(whiteBalance) == look.whiteBalance && Int(brightness) == look.brightness }
-        else { autoMode = fe && c.autoWhiteBalance() }
+        autoMode = look == nil ? fe && c.autoWhiteBalance() : fe && !c.autoWhiteBalance() && !lookDiffers
     }
 
     // Manual white balance at the look's value, then the other three. Click-driven only.
@@ -1030,13 +1019,16 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         c.setSaturation(l.saturation)
     }
 
-    // Save (or update) the look from the camera's current values.
+    // Save (or update) the look from the controller's values, read once. If the camera sets white
+    // balance, turn that off and write the saved value so the camera holds what the slider shows.
     func saveLook() {
         guard let c = controller else { return }
-        whiteBalance = Double(c.whiteBalance())
-        brightness = Double(c.bright())
-        look = Look(whiteBalance: c.whiteBalance(), brightness: c.bright(),
-                    contrast: c.contrast(), saturation: c.saturation())
+        let l = Look(whiteBalance: c.whiteBalance(), brightness: c.bright(),
+                     contrast: c.contrast(), saturation: c.saturation())
+        whiteBalance = Double(l.whiteBalance)
+        brightness = Double(l.brightness)
+        if c.autoWhiteBalance() { c.setAutoWhiteBalance(false); c.setWhiteBalance(l.whiteBalance) }
+        look = l
         recomputeAutoMode()
     }
 
@@ -1061,6 +1053,14 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
             if let look { applyLook(look, c) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refresh() }
+    }
+}
+
+extension CameraModel.Look {
+    // A missing key reads as "no look".
+    init?(_ d: [String: Int]?) {
+        guard let d, let w = d["wb"], let b = d["brightness"], let c = d["contrast"], let s = d["saturation"] else { return nil }
+        self.init(whiteBalance: w, brightness: b, contrast: c, saturation: s)
     }
 }
 
@@ -1563,17 +1563,24 @@ struct PanelView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 13)
-            .padding(.bottom, 8)
+            .padding(.bottom, lookHint == nil ? 13 : 8)
 
-            Text(model.look == nil ? "Camera picks exposure and colour."
-                 : model.lookDiffers ? "Colour differs from your look. Auto On puts it back; Update saves the new colour."
-                 : "Camera picks exposure. Colour stays on your look.")
-                .font(.system(size: 10, design: .rounded))
-                .foregroundColor(Aperture.label)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 18)
-                .padding(.bottom, 13)
+            if let hint = lookHint {
+                Text(hint)
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundColor(Aperture.label)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 13)
+            }
         }
+    }
+
+    // No hint when Auto is Off and the colour matches the look (or there is no look).
+    private var lookHint: String? {
+        if model.look == nil { return model.autoMode ? "Camera picks exposure and colour." : nil }
+        if model.lookDiffers { return "Colour differs from your look. Auto On puts it back; Update saves the new colour." }
+        return model.autoMode ? "Camera picks exposure. Colour stays on your look." : nil
     }
 
     // Same look as the Auto button: accent text, accent 0.35 stroke, 8 pt corners. `strong` is the
