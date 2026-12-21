@@ -175,6 +175,29 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     @Published var autoMode = true
 
+    // MARK: Saved colour look. Written back only on a click (Auto On, Reset), never at launch,
+    // connect, replug or wake: the camera overwrites a write made before its video stream starts.
+    struct Look {
+        var whiteBalance: Int, brightness: Int, contrast: Int, saturation: Int
+        var dict: [String: Int] {
+            ["wb": whiteBalance, "brightness": brightness, "contrast": contrast, "saturation": saturation]
+        }
+    }
+    @Published var look: Look? = Look(UserDefaults.standard.dictionary(forKey: "savedLook") as? [String: Int]) {
+        didSet {
+            if let look { UserDefaults.standard.set(look.dict, forKey: "savedLook") }
+            else { UserDefaults.standard.removeObject(forKey: "savedLook") }
+        }
+    }
+    // True when a look is saved and the colour is off it. Contrast and saturation come from the
+    // controller's cache (no slider, so only this app's own writes change them; the CLI is a
+    // separate process with its own cache).
+    var lookDiffers: Bool {
+        guard let look, let c = controller else { return false }
+        return Int(whiteBalance) != look.whiteBalance || Int(brightness) != look.brightness
+            || c.contrast() != look.contrast || c.saturation() != look.saturation
+    }
+
     // MARK: Mic (CoreAudio, mirrors the CLI's OBSBOT audio device lookup)
     @Published var micAvailable = false
     @Published var micVolume: Double = 100   // 0-100
@@ -913,8 +936,7 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         whiteBalance = Double(c.whiteBalance())
         brightness = Double(c.bright())
 
-        // Auto reflects the camera's actual state: all three auto-capable controls in auto.
-        autoMode = c.autoFocus() && c.autoWhiteBalance() && c.autoExposureMode() != UVC_AEMode_Manual
+        recomputeAutoMode()
 
         logLine("obsbot-gui: connected to \(deviceName), zoom=\(Int(zoom)) exposure=\(Int(exposure)) wb=\(Int(whiteBalance))K bright=\(Int(brightness))")
 
@@ -973,24 +995,75 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     func setWhiteBalance(_ v: Double) {
         guard let c = controller else { return }
         if c.autoWhiteBalance() { c.setAutoWhiteBalance(false); autoMode = false }
+        else if look != nil { autoMode = false } // auto white balance is already off with a look
         c.setWhiteBalance(Int(v))
     }
 
-    func setBrightness(_ v: Double) { controller?.setBright(Int(v)) }
+    func setBrightness(_ v: Double) {
+        controller?.setBright(Int(v))
+        if look != nil { autoMode = false } // with a look, moving brightness leaves "on the look"
+    }
+
+    // With a look, Auto On = focus and exposure auto, auto white balance off, colour equal to the look.
+    private func recomputeAutoMode() {
+        guard let c = controller else { return }
+        let fe = c.autoFocus() && c.autoExposureMode() != UVC_AEMode_Manual
+        autoMode = look == nil ? fe && c.autoWhiteBalance() : fe && !c.autoWhiteBalance() && !lookDiffers
+    }
+
+    // Manual white balance at the look's value, then the other three. Click-driven only.
+    private func applyLook(_ l: Look, _ c: VVUVCController) {
+        whiteBalance = Double(l.whiteBalance) // sliders show the look at once, not after the 0.3 s refresh
+        brightness = Double(l.brightness)
+        c.setAutoWhiteBalance(false)
+        c.setWhiteBalance(l.whiteBalance)
+        c.setBright(l.brightness)
+        c.setContrast(l.contrast)
+        c.setSaturation(l.saturation)
+    }
+
+    // Save (or update) the look from the controller's values, read once. If the camera sets white
+    // balance, turn that off and write the saved value so the camera holds what the slider shows.
+    func saveLook() {
+        guard let c = controller else { return }
+        let l = Look(whiteBalance: c.whiteBalance(), brightness: c.bright(),
+                     contrast: c.contrast(), saturation: c.saturation())
+        whiteBalance = Double(l.whiteBalance)
+        brightness = Double(l.brightness)
+        if c.autoWhiteBalance() { c.setAutoWhiteBalance(false); c.setWhiteBalance(l.whiteBalance) }
+        look = l
+        recomputeAutoMode()
+    }
+
+    func clearLook() {
+        look = nil
+        recomputeAutoMode()
+    }
 
     func setAuto(_ on: Bool) {
         guard let c = controller else { return }
         c.setAutoFocus(on)
-        c.setAutoWhiteBalance(on)
         c.setAutoExposureMode(on ? UVC_AEMode_Auto : UVC_AEMode_Manual)
+        if on, let look { applyLook(look, c) } else { c.setAutoWhiteBalance(on) }
         autoMode = on
         // Snap sliders back to what the camera actually settled on.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refresh() }
     }
 
     func reset() {
-        controller?.resetParamsToDefaults()
+        if let c = controller {
+            c.resetParamsToDefaults()
+            if let look { applyLook(look, c) }
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.refresh() }
+    }
+}
+
+extension CameraModel.Look {
+    // A missing key reads as "no look".
+    init?(_ d: [String: Int]?) {
+        guard let d, let w = d["wb"], let b = d["brightness"], let c = d["contrast"], let s = d["saturation"] else { return nil }
+        self.init(whiteBalance: w, brightness: b, contrast: c, saturation: s)
     }
 }
 
@@ -1288,6 +1361,9 @@ struct PanelView: View {
             quitRow
         }
         .frame(width: 300)
+        // Take the full height of the content. The pinned window starts 480 pt tall; a taller panel
+        // was squeezed and the hint Texts (the only views that can shrink) cut to one line with "…".
+        .fixedSize(horizontal: false, vertical: true)
         .background(
             LinearGradient(colors: [Aperture.bgTop, Aperture.bgBottom], startPoint: .top, endPoint: .bottom)
         )
@@ -1460,6 +1536,10 @@ struct PanelView: View {
 
             hairline
 
+            lookRow
+
+            hairline
+
             HStack(spacing: 10) {
                 Button(action: { model.setAuto(!model.autoMode) }) {
                     Text(model.autoMode ? "Auto  On" : "Auto  Off")
@@ -1488,8 +1568,77 @@ struct PanelView: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 13)
+            .padding(.top, 13)
+            .padding(.bottom, lookHint == nil ? 13 : 8)
+
+            if let hint = lookHint {
+                Text(hint)
+                    .font(.system(size: 10, design: .rounded))
+                    .foregroundColor(Aperture.label)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 13)
+            }
         }
+    }
+
+    // No hint when Auto is Off and the colour matches the look (or there is no look).
+    private var lookHint: String? {
+        if model.look == nil { return model.autoMode ? "Camera picks exposure and colour." : nil }
+        if model.lookDiffers { return "Colour differs from your look. Auto On puts it back; Update saves the new colour." }
+        return model.autoMode ? "Camera picks exposure. Colour stays on your look." : nil
+    }
+
+    // Same look as the Auto button: accent text, accent 0.35 stroke, 8 pt corners. `strong` is the
+    // "your colour differs from the look" emphasis on Update.
+    private func ghostButton(_ title: String, strong: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundColor(Aperture.accent)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Aperture.accent.opacity(strong ? 0.22 : 0.05))
+                .overlay(RoundedRectangle(cornerRadius: 8)
+                    .stroke(Aperture.accent.opacity(strong ? 1 : 0.35), lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var lookRow: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("LOOK")
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .foregroundColor(Aperture.label)
+                    .kerning(0.4)
+                if let look = model.look {
+                    Text(verbatim: "\(look.whiteBalance) K · \(look.brightness)") // verbatim: no "5,000" grouping
+                        .font(.system(size: 12, weight: .semibold, design: .rounded).monospacedDigit())
+                        .foregroundColor(Aperture.value)
+                } else {
+                    Text("none saved")
+                        .font(.system(size: 12, design: .rounded))
+                        .foregroundColor(Aperture.label)
+                }
+            }
+            Spacer(minLength: 6)
+            if model.look == nil {
+                ghostButton("Save this look", action: model.saveLook)
+            } else {
+                ghostButton("Update", strong: model.lookDiffers, action: model.saveLook)
+                Button(action: model.clearLook) {
+                    Text("Clear")
+                        .font(.system(size: 10.5, design: .rounded))
+                        .foregroundColor(Aperture.label)
+                        .underline()
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 12)
     }
 
     // Always-present footer. This is an LSUIElement agent (no Dock icon, no app menu), so this
