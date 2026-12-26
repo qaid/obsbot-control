@@ -9,6 +9,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
 
 cp ../design/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+cp ../LICENSE ../vendor/VVUVCKit-LICENSE.txt "$APP/Contents/Resources/"
 
 # Self-contained bundle: copy the vendored frameworks in and point rpath at them.
 cp -R ../vendor/VVUVCKit.framework ../vendor/USBBusProber.framework "$APP/Contents/Frameworks/"
