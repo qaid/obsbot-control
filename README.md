@@ -117,5 +117,13 @@ vendor/         VVUVCKit.framework + USBBusProber.framework (open source)
 
 ## Third-party code
 
-VVUVCKit and USBBusProber by vade (mrRay), redistributed under their original
-license. See `vendor/*/`.
+The two frameworks in `vendor/` come from [mrRay/VVUVCKit](https://github.com/mrRay/VVUVCKit)
+and keep their own licenses:
+
+- VVUVCKit: MIT, copyright 2014 Vidvox, LLC. See `vendor/VVUVCKit-LICENSE.txt`.
+- USBBusProber: Apple Public Source License 2.0. See
+  `vendor/USBBusProber.framework/Versions/A/Resources/APPLE_LICENSE`.
+
+## License
+
+MIT for everything outside `vendor/`. See `LICENSE`.
