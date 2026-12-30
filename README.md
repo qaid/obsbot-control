@@ -109,7 +109,9 @@ normal build doesn't need a rasterizer.
 
 ```
 main.m          the CLI
+mic_mute.h      mic mute switch, shared by the CLI and the GUI
 build.sh        one-line clang build for the CLI
+tests/          run.sh checks mic_mute.h without a camera
 gui/            OBSBOT Control.app: SwiftUI/AppKit menu-bar GUI + its build.sh
 design/         app icon source (appicon.svg), make-icon.sh, built AppIcon.icns
 vendor/         VVUVCKit.framework + USBBusProber.framework (open source)

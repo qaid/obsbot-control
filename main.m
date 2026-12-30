@@ -4,6 +4,7 @@
 #import <IOKit/usb/IOUSBLib.h>
 #import <VVUVCKit/VVUVCKit.h>
 #import <CoreAudio/CoreAudio.h>
+#import "mic_mute.h"
 
 #define OBSBOT_VID 13668
 #define OBSBOT_PID 65275
@@ -175,20 +176,6 @@ static void audioSetVolume(AudioObjectID objID, Float32 value) {
     AudioObjectSetPropertyData(objID, &address, 0, NULL, sizeof(Float32), &value);
 }
 
-static BOOL audioGetMute(AudioObjectID objID) {
-    AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain };
-    UInt32 value = 0;
-    UInt32 size = sizeof(UInt32);
-    AudioObjectGetPropertyData(objID, &address, 0, NULL, &size, &value);
-    return value == 1;
-}
-
-static void audioSetMute(AudioObjectID objID, BOOL mute) {
-    AudioObjectPropertyAddress address = { kAudioDevicePropertyMute, kAudioObjectPropertyScopeInput, kAudioObjectPropertyElementMain };
-    UInt32 value = mute ? 1 : 0;
-    AudioObjectSetPropertyData(objID, &address, 0, NULL, sizeof(UInt32), &value);
-}
-
 static void printUsage(void) {
     fprintf(stderr, "Usage:\n");
     fprintf(stderr, "  obsbot get\n");
@@ -250,7 +237,7 @@ int main(int argc, const char *argv[]) {
                     printf("mic volume: %d%% (0-100)\n", pct);
                 }
                 if (audioHasProperty(audioID, kAudioDevicePropertyMute)) {
-                    printf("mic: %s\n", audioGetMute(audioID) ? "muted" : "unmuted");
+                    printf("mic: %s\n", micIsMuted(audioID) ? "muted" : "unmuted");
                 }
             }
             return 0;
@@ -304,11 +291,17 @@ int main(int argc, const char *argv[]) {
                     return 1;
                 }
                 if ([valStr caseInsensitiveCompare:@"mute"] == NSOrderedSame) {
-                    audioSetMute(audioID, YES);
+                    if (!micSetMuted(audioID, true)) {
+                        fprintf(stderr, "Error: the mute was not confirmed. The mic may still be on.\n");
+                        return 1;
+                    }
                     printf("Mic muted.\n");
                     return 0;
                 } else if ([valStr caseInsensitiveCompare:@"unmute"] == NSOrderedSame) {
-                    audioSetMute(audioID, NO);
+                    if (!micSetMuted(audioID, false)) {
+                        fprintf(stderr, "Error: the unmute was not confirmed. The mic may still be muted.\n");
+                        return 1;
+                    }
                     printf("Mic unmuted.\n");
                     return 0;
                 } else {

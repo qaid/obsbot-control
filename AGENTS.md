@@ -26,7 +26,9 @@ See `README.md` for the feature list, controls table, and usage. Do not restate 
 
 ```
 main.m          the CLI
+mic_mute.h      mic mute switch, shared by the CLI and the GUI
 build.sh        clang build for the CLI -> ./obsbot
+tests/          run.sh checks mic_mute.h without a camera
 gui/            OBSBOT Control.app: SwiftUI/AppKit menu-bar app + its build.sh
 design/         app icon: appicon.svg (source), make-icon.sh, AppIcon.icns
 vendor/         VVUVCKit + USBBusProber frameworks (do not edit)

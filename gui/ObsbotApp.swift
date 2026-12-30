@@ -117,8 +117,6 @@ func audioHasProperty(_ objID: AudioObjectID, _ selector: AudioObjectPropertySel
 
 func audioGetVolume(_ objID: AudioObjectID) -> Float32 { audioGet(objID, kAudioDevicePropertyVolumeScalar, initial: Float32(0)) }
 func audioSetVolume(_ objID: AudioObjectID, _ value: Float32) { audioSet(objID, kAudioDevicePropertyVolumeScalar, value) }
-func audioGetMute(_ objID: AudioObjectID) -> Bool { audioGet(objID, kAudioDevicePropertyMute, initial: UInt32(0)) == 1 }
-func audioSetMute(_ objID: AudioObjectID, _ mute: Bool) { audioSet(objID, kAudioDevicePropertyMute, UInt32(mute ? 1 : 0)) }
 
 // Runs `granted` when access to `media` is (or becomes) authorized, else `denied`. The answer to
 // a permission prompt arrives on main.
@@ -201,7 +199,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
     // MARK: Mic (CoreAudio, mirrors the CLI's OBSBOT audio device lookup)
     @Published var micAvailable = false
     @Published var micVolume: Double = 100   // 0-100
-    @Published var micMuted = false
+    @Published var micMuted = false          // true only when the device itself reports "muted"
+    @Published var micMuteError: String?     // set when the last mute or unmute click was not confirmed
     private var audioDeviceID: AudioObjectID = 0
 
     // MARK: Mic level meter (separate AVCaptureSession tapping the OBSBOT mic's audio channel)
@@ -955,7 +954,8 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
         audioDeviceID = id
         micAvailable = true
         micVolume = Double(audioGetVolume(id) * 100)
-        micMuted = audioHasProperty(id, kAudioDevicePropertyMute) ? audioGetMute(id) : false
+        micMuted = micIsMuted(id)
+        micMuteError = nil
         logLine("mic: found OBSBOT audio device, volume=\(Int(micVolume.rounded()))% muted=\(micMuted)")
 
         // The audio device ID is ephemeral (re-plugs get a new one), so re-arm the keep-alive
@@ -977,8 +977,13 @@ final class CameraModel: NSObject, ObservableObject, AVCaptureVideoDataOutputSam
 
     func setMicMuted(_ muted: Bool) {
         guard audioDeviceID != 0 else { return }
-        micMuted = muted
-        audioSetMute(audioDeviceID, muted)
+        let confirmed = micSetMuted(audioDeviceID, muted)
+        // A mute that is not confirmed shows as "on": a wrong "on" is safer than a wrong "muted".
+        micMuted = confirmed ? muted : !muted && micIsMuted(audioDeviceID)
+        micMuteError = confirmed ? nil
+            : muted ? "Mute did not work. Your mic may still be on."
+            : "Unmute did not work. Your mic may still be muted."
+        if !confirmed { logLine("mic: \(muted ? "mute" : "unmute") was not confirmed by the device") }
     }
 
     func setZoom(_ v: Double) { controller?.setZoom(Int(v)) }
@@ -1489,6 +1494,12 @@ struct PanelView: View {
                         }
                         .buttonStyle(.plain)
                         .help(model.micMuted ? "Unmute microphone" : "Mute microphone")
+                    }
+
+                    if let error = model.micMuteError {
+                        Text(error)
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundColor(Aperture.text)
                     }
 
                     // Live input level meter. Simpler-correct choice: mute silences the mic's output
